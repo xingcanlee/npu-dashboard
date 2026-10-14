@@ -755,7 +755,6 @@ PAGE = r"""<!DOCTYPE html>
   .addrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
   input[type=text]{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
                    border-radius:6px;padding:6px 9px;font-size:12px;min-width:0}
-  input.mine-in{width:200px;padding:4px 8px}
   td.ops{white-space:nowrap}
   td.ops button+button{margin-left:6px}
   .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px}
@@ -813,12 +812,6 @@ PAGE = r"""<!DOCTYPE html>
       <option value="300">5min</option>
     </select>
   </div>
-  <div class="stat"><span>我的关键词</span>
-    <input id="mine" class="mine-in" type="text" placeholder="如 工号，多个用逗号分隔"
-      title="容器名 / NPU 进程名里包含任一关键词即标记为「我的」；支持多个关键词，用逗号 / 空格分隔（回车或失焦自动保存）"
-      onchange="saveMineKey(this.value)"
-      onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
-  </div>
   <button id="btn" onclick="check()">刷新 / 重新检查</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
 </header>
@@ -849,6 +842,16 @@ PAGE = r"""<!DOCTYPE html>
           title="本机 SSH 私钥路径；留空则自动探测"
           onchange="saveSshSetting()"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+      </div>
+      <div class="addrow" style="margin-bottom:4px">
+        <span class="muted" style="font-size:12px">我的关键词</span>
+        <input type="text" id="mine" placeholder="如 工号，可填多个" style="flex:1;min-width:220px"
+          title="容器名 / NPU 进程名里包含任一关键词即标记为「我的」；多个关键词用 逗号 / 空格 / 分号 / 顿号 分隔（回车或失焦自动保存）"
+          onchange="saveMineKey(this.value)"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+      </div>
+      <div class="muted" style="font-size:11px;margin:0 0 10px 6px">
+        用于把容器 / NPU 进程标记为「我的」（命中任一关键词即可）。多个关键词请用 <b>逗号</b>（, 或 ，）、<b>空格</b>、<b>分号</b>（; 或 ；）或 <b>顿号</b>（、）分隔。
       </div>
       <div class="addrow">
         <input type="text" id="dev-ip" placeholder="IP 或主机名，如 10.246.63.24" style="flex:1.2;min-width:180px">
@@ -885,7 +888,7 @@ function showToast(msg){
 }
 
 // 判断是否为自己的（容器名或进程名里带我的关键词，支持多个关键词）
-// 关键词可在顶部「我的关键词」里修改，持久化在服务端；为空时不标记。
+// 关键词可在「设备管理」面板里修改，持久化在服务端；为空时不标记。
 let MINE_KEYS = [];
 function parseMineKeys(s){
   return String(s==null?"":s).split(/[\s,，;；、]+/).map(x=>x.trim()).filter(Boolean);
