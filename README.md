@@ -19,7 +19,6 @@
 | Windows 10/11 | 已在 Windows 上验证 |
 | Python 3 | 从 python.org 装，勾选 “Add python.exe to PATH” |
 | OpenSSH 客户端 | Windows 可选功能：设置 → 应用 → 可选功能 → 添加功能 → OpenSSH 客户端 |
-| 你的 SSH 私钥 | 放在 `%USERPROFILE%\.ssh\` 下，程序自动探测；也可在页面里手动指定 |
 
 > 不需要 pip，也不需要安装任何第三方库（全部用 Python 标准库 + 系统自带 `ssh`）。
 
