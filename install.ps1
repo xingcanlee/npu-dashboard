@@ -70,4 +70,4 @@ try {
 Write-Host ""
 Write-Host "Done. Double-click 'NPU-Dashboard' on your Desktop to start." -ForegroundColor Cyan
 Write-Host "Panel URL: http://127.0.0.1:8765/" -ForegroundColor Cyan
-Write-Host "First run: open '设备管理' (Device manager) to set your SSH user/private key and add machines." -ForegroundColor Cyan
+Write-Host "First run: open Device manager in the page to set your SSH user/private key and add machines." -ForegroundColor Cyan
