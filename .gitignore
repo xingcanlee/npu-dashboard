@@ -1,0 +1,17 @@
+# 本地运行时产物 / 个人数据（不要提交、不要分发）
+devices.json
+npu_dashboard_devices.json
+
+# 本机勘察输出（含机器信息）
+recon_*.txt
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini

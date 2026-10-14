@@ -1,0 +1,1579 @@
+# -*- coding: utf-8 -*-
+"""
+NPU 巡检面板（只读）
+------------------------------------------------------------
+每次浏览器刷新即触发一轮针对全部服务器的只读检查：
+  - npu-smi info   : 每张卡每个 die 的健康 / AICore / HBM 占用
+  - docker ps -a   : 容器清单
+  - /proc/<pid>/cgroup : 把占用 NPU 的进程映射回容器名称
+绝对只读：不 stop / 不 rm / 不 exec 进任何容器，不做任何变更。
+设备清单可在页面「设备管理」里增删 / 临时屏蔽，仅保存 ip / 备注 / 是否启用；
+新增设备时弹本地 cmd 让用户输入一次临时密码写入公钥，程序不保存任何密码。
+本地监听 127.0.0.1:8765
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+# ----------------------------------------------------------------------------
+# SSH 连接参数（全部自动探测 / 可在「设备管理」里覆盖，便于打包分发）
+#   - 私钥：~/.ssh 下自动探测 id_ed25519 / id_rsa / id_ecdsa，找不到再扫描 id_*
+#   - 用户名：默认 root，可在页面里改
+# 不依赖任何本机绝对路径，也不依赖 ~/.ssh/config 里的别名。
+# ----------------------------------------------------------------------------
+HOME_DIR = (os.environ.get("USERPROFILE") or os.environ.get("HOME")
+            or os.path.expanduser("~") or "").strip()
+SSH_DIR = os.path.join(HOME_DIR, ".ssh") if HOME_DIR else ""
+# UserKnownHostsFile 指向黑洞设备，避免写本机 known_hosts 失败而打断连接
+NULL_FILE = "NUL" if os.name == "nt" else "/dev/null"
+DEFAULT_SSH_USER = "root"
+# 自动探测私钥的优先顺序
+SSH_KEY_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
+
+# 设备清单落盘位置（只存 ip / 备注 / 是否启用，绝不保存任何密码）
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
+
+# 首次运行时的默认设备
+DEFAULT_DEVICES = [
+    {"ip": "80.5.9.113", "label": "历史 PCP / Vision 服务器", "enabled": True},
+    {"ip": "80.5.9.114", "label": "单机（16×9382）", "enabled": True},
+    {"ip": "80.5.9.126", "label": "单机 W4/W8 验证（k8s-node-27）", "enabled": True},
+    {"ip": "80.5.17.122", "label": "W4A8 启动验证（node-17-122）", "enabled": True},
+    {"ip": "10.246.63.22", "label": "双机 PD · P 端（A3-syn-12）", "enabled": True},
+    {"ip": "10.246.63.23", "label": "双机 PD · D 端（A3-syn-13）", "enabled": True},
+]
+
+SSH_TIMEOUT = 160
+
+
+def _devices_fallback():
+    return os.path.join(tempfile.gettempdir(), "npu_dashboard_devices.json")
+
+
+def _read_store():
+    """读取持久化 JSON（设备清单 + 面板设置）；任何异常都回落到空。"""
+    seen = []
+    for path in (DEVICES_FILE, _devices_fallback()):
+        if path in seen:
+            continue
+        seen.append(path)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:  # noqa: BLE001
+            continue
+    return {}
+
+
+def load_devices():
+    """读取设备清单；文件不存在时用默认清单初始化。"""
+    if not os.path.exists(DEVICES_FILE) and not os.path.exists(_devices_fallback()):
+        save_devices(DEFAULT_DEVICES)
+        return [dict(d) for d in DEFAULT_DEVICES]
+    devs = []
+    for d in _read_store().get("devices", []):
+        ip = str(d.get("ip", "")).strip()
+        if not ip:
+            continue
+        devs.append({
+            "ip": ip,
+            "label": str(d.get("label", "")).strip(),
+            "enabled": bool(d.get("enabled", True)),
+        })
+    return devs if devs else [dict(d) for d in DEFAULT_DEVICES]
+
+
+# 自动刷新可选间隔（秒）；默认 20s
+AUTO_CHOICES = (0, 15, 20, 30, 60, 300)
+# mine_key：标记「我的」容器/进程；ssh_user / ssh_key 可在页面「设备管理」里覆盖
+SETTINGS_DEFAULT = {"auto_refresh": 20, "mine_key": "",
+                    "ssh_user": DEFAULT_SSH_USER, "ssh_key": ""}
+# 工号（用于标记「我的」容器/进程）最大长度
+MINE_KEY_MAX = 64
+SSH_USER_MAX = 64
+SSH_KEY_MAX = 512
+
+
+def load_settings():
+    """读取面板设置（持久化），非法值回落默认。"""
+    out = dict(SETTINGS_DEFAULT)
+    raw = _read_store().get("settings") or {}
+    try:
+        v = int(raw.get("auto_refresh", out["auto_refresh"]))
+        if v in AUTO_CHOICES:
+            out["auto_refresh"] = v
+    except (TypeError, ValueError):
+        pass
+    mk = str(raw.get("mine_key", out["mine_key"]) or "").strip()
+    if len(mk) <= MINE_KEY_MAX:
+        out["mine_key"] = mk
+    su = str(raw.get("ssh_user", out["ssh_user"]) or "").strip() or DEFAULT_SSH_USER
+    if len(su) <= SSH_USER_MAX:
+        out["ssh_user"] = su
+    sk = str(raw.get("ssh_key", out["ssh_key"]) or "").strip()
+    if len(sk) <= SSH_KEY_MAX:
+        out["ssh_key"] = sk
+    return out
+
+
+def ssh_user():
+    """当前使用的 SSH 登录用户名。"""
+    return load_settings().get("ssh_user") or DEFAULT_SSH_USER
+
+
+def detect_ssh_key():
+    """在 ~/.ssh 下自动探测可用私钥，返回路径；找不到返回空串。"""
+    if not SSH_DIR or not os.path.isdir(SSH_DIR):
+        return ""
+    for name in SSH_KEY_NAMES:
+        p = os.path.join(SSH_DIR, name)
+        if os.path.isfile(p):
+            return p
+    try:  # 兜底：扫描任意 id_* 私钥（排除 .pub）
+        for name in sorted(os.listdir(SSH_DIR)):
+            if name.startswith("id_") and not name.endswith(".pub"):
+                p = os.path.join(SSH_DIR, name)
+                if os.path.isfile(p):
+                    return p
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_ssh_key():
+    """最终使用的私钥：设置项 ssh_key（存在时）> 自动探测。"""
+    k = load_settings().get("ssh_key") or ""
+    if k and os.path.isfile(k):
+        return k
+    return detect_ssh_key()
+
+
+def save_devices(devs, settings=None):
+    """写盘（设备清单 + 面板设置）；脚本目录若无写权限（如沙箱），退回用户临时目录。"""
+    global DEVICES_FILE
+    if settings is None:
+        settings = load_settings()
+    payload = json.dumps({"devices": devs, "settings": settings},
+                         ensure_ascii=False, indent=2)
+    try:
+        with open(DEVICES_FILE, "w", encoding="utf-8") as f:
+            f.write(payload)
+        return
+    except OSError:
+        DEVICES_FILE = _devices_fallback()
+    with open(DEVICES_FILE, "w", encoding="utf-8") as f:
+        f.write(payload)
+
+
+def enabled_devices():
+    return [d for d in load_devices() if d["enabled"]]
+
+
+def pubkey_path():
+    """返回当前使用的公钥路径（<私钥>.pub）；未探测到私钥则返回 None。"""
+    key = resolve_ssh_key()
+    if not key:
+        return None
+    pub = key + ".pub"
+    return pub if os.path.exists(pub) else key
+
+
+def read_pubkey():
+    """读取公钥文本；无 .pub 时用 ssh-keygen -y 从私钥派生（不落盘）。"""
+    key = resolve_ssh_key()
+    if not key:
+        return "", "未找到 SSH 私钥（请确认 ~/.ssh 下存在 id_ed25519 / id_rsa 等）"
+    pub = key + ".pub"
+    if os.path.exists(pub):
+        try:
+            with open(pub, "r", encoding="utf-8", errors="replace") as f:
+                return f.read().strip(), ""
+        except OSError as e:  # noqa: BLE001
+            return "", "读取公钥失败：%s" % e
+    try:
+        p = subprocess.run(["ssh-keygen", "-y", "-f", key], capture_output=True,
+                           stdin=subprocess.DEVNULL, encoding="utf-8",
+                           errors="replace", timeout=10)
+    except Exception as e:  # noqa: BLE001
+        return "", "无法派生公钥：%s" % e
+    if p.returncode == 0 and (p.stdout or "").strip():
+        return p.stdout.strip(), ""
+    return "", "无法派生公钥：%s" % (p.stderr or "").strip()
+
+
+IP_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+
+
+def spawn_key_install(ip):
+    """弹出 cmd 窗口，交互式输入登录密码把公钥写入目标机（不保存密码）。"""
+    pubkey, err = read_pubkey()
+    if err:
+        return False, err, ""
+    if not pubkey:
+        return False, "公钥为空，无法安装", ""
+    user = ssh_user()
+    bat = os.path.join(tempfile.gettempdir(), "npu_add_%s.bat" % ip.replace(".", "_"))
+    # 公钥直接内联进远端命令（不经过 ssh 的 stdin）。
+    # 用 type 管道喂 stdin 时，ssh 可能把 stdin 当作密码来源消耗掉，
+    # 导致远端 cat 读到空内容，却仍打印成功标记（假成功）。
+    remote = (
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+        "grep -qxF '{k}' ~/.ssh/authorized_keys 2>/dev/null || echo '{k}' >> ~/.ssh/authorized_keys; "
+        "chmod 600 ~/.ssh/authorized_keys && "
+        "grep -qxF '{k}' ~/.ssh/authorized_keys && echo KEY_INSTALLED_OK"
+    ).format(k=pubkey)
+    # 关键：不让 ssh 读写本地 known_hosts。
+    # 本机（沙箱环境）HOME 为空且 .ssh 目录不可写，accept-new 写 known_hosts 会
+    # 报 mkstemp: Permission denied 并打断连接，导致公钥写不进去。
+    cmd = (
+        'ssh -o User={u} -o PubkeyAuthentication=no '
+        "-o PreferredAuthentications=password,keyboard-interactive "
+        "-o StrictHostKeyChecking=no -o UserKnownHostsFile=" + NULL_FILE + " "
+        "-o LogLevel=ERROR -o ConnectTimeout=15 "
+        "{u}@{ip} \"{remote}\""
+    ).format(u=user, ip=ip, remote=remote)
+    lines = [
+        "@echo off",
+        "set \"HOME=%USERPROFILE%\"",
+        "echo ============================================================",
+        "echo  为新设备 %s 安装公钥（用户名 %s）" % (ip, user),
+        "echo  提示 password: 时请输入该机器的登录密码（仅在本窗口输入）",
+        "echo  本面板/程序不会保存任何密码。",
+        "echo ============================================================",
+        "echo.",
+        cmd,
+        "echo.",
+        "echo 出现 KEY_INSTALLED_OK 表示公钥已写入该机器（可关闭本窗口）。",
+        "pause",
+    ]
+    with open(bat, "w", encoding="gbk", errors="replace") as f:
+        f.write("\r\n".join(lines) + "\r\n")
+    try:
+        # start 会新开一个独立控制台窗口给用户输入密码
+        subprocess.Popen(["cmd", "/c", "start", "", "cmd", "/k", bat])
+    except Exception as e:  # noqa: BLE001
+        return False, "无法弹出 cmd：%s" % e, bat
+    return True, "", bat
+
+
+PHASE1_CMD = (
+    "echo @@H; hostname; uptime -p 2>/dev/null || uptime; "
+    "echo @@L; cat /proc/loadavg; "
+    "echo @@S; cat /etc/vaws/host-info.json 2>/dev/null; "
+    "grep -hE 'VAWS_NPU_SOC|SOC_VERSION' /etc/profile.d/vaws-ascend-env.sh 2>/dev/null; "
+    "echo @@N; _t0=$(date +%s%N); npu-smi info 2>&1; _t1=$(date +%s%N); "
+    "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
+    "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
+    "echo @@E"
+)
+
+# npu-smi 超过该毫秒数即判定该机器存在问题
+NPU_SLOW_MS = 20000
+
+BUS_RE = re.compile(r"^\d{4}:[0-9A-Fa-f]{2}:\d{2}\.\d$")
+HBM_RE = re.compile(r"^(\S+)\s+(\d+)\s*/\s*(\d+)\s+(\d+)\s*/\s*(\d+)$")
+CGROUP_CID_RE = re.compile(r"([0-9a-f]{64})")
+
+
+def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
+    """执行一条只读远程命令，返回 (ok, stdout, stderr)。"""
+    key = resolve_ssh_key()
+    argv = [
+        "ssh",
+        # -n / stdin=DEVNULL：让 ssh 不从当前控制台读取标准输入。
+        # 面板实例由桌面窗口启动时，ssh 若继承窗口 stdin，在会话收尾阶段会
+        # 间歇性阻塞（Windows OpenSSH 已知问题），表现为偶发 85~160s 长尾超时。
+        "-n",
+        "-o", "HostName=" + ip,
+        "-o", "User=" + ssh_user(),
+    ]
+    if key:
+        # 显式指定私钥并只用该私钥，避免误用其它 key / ssh-agent
+        argv += ["-i", key, "-o", "IdentitiesOnly=yes"]
+    argv += [
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=no",
+        "-o", "UserKnownHostsFile=" + NULL_FILE,
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        ip,
+        remote_cmd,
+    ]
+    env = os.environ.copy()
+    if not env.get("HOME"):
+        env["HOME"] = env.get("USERPROFILE", "")
+    try:
+        p = subprocess.run(
+            argv,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "", "SSH 超时（%ds）" % timeout
+    except Exception as e:  # noqa: BLE001
+        return False, "", "SSH 调用失败：%s" % e
+    # 远端登录 shell 噪音（如 /root/.gitconfig）不影响结果，只看 stdout
+    return p.returncode == 0, p.stdout or "", p.stderr or ""
+
+
+def split_sections(text):
+    """按 @@X 标记切分 Phase1 输出。"""
+    sec = {"H": "", "L": "", "S": "", "N": "", "T": "", "D": ""}
+    cur = None
+    buf = []
+    for line in text.splitlines():
+        m = re.match(r"^@@([HLSNTDE])\s*$", line.strip())
+        if m:
+            if cur is not None:
+                sec[cur] = "\n".join(buf).strip("\n")
+            tag = m.group(1)
+            if tag == "E":
+                cur = None
+                buf = []
+                continue
+            cur = tag
+            buf = []
+        elif cur is not None:
+            buf.append(line)
+    if cur is not None:
+        sec[cur] = "\n".join(buf).strip("\n")
+    return sec
+
+
+def friendly_ssh_error(stderr):
+    """把底层 SSH 报错归类为面向用户的「访问不通」说明。"""
+    s = (stderr or "").strip()
+    low = s.lower()
+    if "permission denied" in low:
+        return "访问不通：认证失败（该机未配置本机公钥，或 root 禁止密钥登录）"
+    if "connection refused" in low:
+        return "访问不通：SSH 端口拒绝连接（服务未启动或端口不对）"
+    if "no route to host" in low:
+        return "访问不通：网络不可达（无路由）"
+    if "connection timed out" in low:
+        return "访问不通：连接超时（网络不通或被防火墙拦截）"
+    if "host key verification failed" in low:
+        return "访问不通：主机密钥校验失败"
+    if "could not resolve hostname" in low:
+        return "访问不通：主机名无法解析"
+    if "connection reset" in low:
+        return "访问不通：连接被重置"
+    if "超时" in s:  # ssh_run 自身的超时文案
+        return "访问不通：" + s.splitlines()[0][:80]
+    if not s:
+        return "访问不通：未收到任何响应"
+    return "访问不通：" + s.splitlines()[0][:120]
+
+
+def parse_soc(text):
+    """从 host-info.json / 环境文件提取芯片 SOC 型号（如 ascend910_9382）。"""
+    m = re.search(r'"soc"\s*:\s*"([^"]+)"', text or "")
+    if m:
+        return m.group(1).strip()
+    m = re.search(r'(?:VAWS_NPU_SOC|SOC_VERSION)\s*=\s*"?([A-Za-z0-9_]+)"?', text or "")
+    if m:
+        return m.group(1).strip()
+    return ""
+
+
+def soc_sku(soc):
+    """ascend910_9382 -> 9382（芯片型号 SKU）。"""
+    m = re.search(r"_(\d{3,4})$", soc or "")
+    return m.group(1) if m else ""
+
+
+def parse_npu(text):
+    """解析 npu-smi info：返回 (version, chips[], procs[])。
+
+    chips: {npu, die, phy, health, power, temp, aicore, mem_use, mem_tot,
+            hbm_use, hbm_tot}
+    procs: {npu, die, pid, name, mem}
+    """
+    version = ""
+    chips = {}
+    procs = []
+    rowa = {}  # npu -> {health, power, temp, name}，Row A 可能先于 Row B 出现
+    m = re.search(r"npu-smi\s+(\S+)\s+Version", text)
+    if m:
+        version = m.group(1)
+
+    def apply_rowa(npu, die):
+        info2 = rowa.get(npu)
+        if info2 and (npu, die) in chips:
+            chips[(npu, die)].update(info2)
+
+    for raw in text.splitlines():
+        if "|" not in raw:
+            continue
+        parts = [c.strip() for c in raw.split("|")]
+        # 首尾为空串的规整行
+        cells = [c for c in parts if c != ""]
+        if raw.strip().startswith("|") and raw.strip().endswith("|"):
+            cells = parts[1:-1]
+
+        # -------- 芯片第二行：Row B（含 Bus-Id）--------
+        if len(cells) == 3 and BUS_RE.match(cells[1]):
+            toks = cells[0].split()
+            if len(toks) >= 2 and toks[0].isdigit() and toks[1].isdigit():
+                # 表头为 "Chip  Phy-ID"：首 token = Chip(0/1)，次 token = Phy-ID(0-15)
+                # 卡号 npU = Phy-ID // 2，die = Chip
+                chip, phy = int(toks[0]), int(toks[1])
+                npu, die = phy // 2, chip
+                m2 = HBM_RE.match(cells[2])
+                aicore = mem_use = mem_tot = hbm_use = hbm_tot = 0
+                if m2:
+                    aicore = _num(m2.group(1))
+                    mem_use, mem_tot = int(m2.group(2)), int(m2.group(3))
+                    hbm_use, hbm_tot = int(m2.group(4)), int(m2.group(5))
+                chips[(npu, die)] = {
+                    "npu": npu, "die": die, "phy": phy, "name": "",
+                    "health": "", "power": None, "temp": None,
+                    "aicore": aicore,
+                    "mem_use": mem_use, "mem_tot": mem_tot,
+                    "hbm_use": hbm_use, "hbm_tot": hbm_tot,
+                }
+                apply_rowa(npu, die)
+            continue
+
+        # -------- 芯片第一行：Row A（含 Health）--------
+        if len(cells) == 3 and cells[1] in ("OK", "Warning", "Critical", "Health"):
+            toks = cells[0].split()
+            if toks and toks[0].isdigit():
+                npu = int(toks[0])
+                health = cells[1]
+                # Row A 首格形如 "0  Ascend910"：第二 token 起为 NPU 型号
+                model = " ".join(toks[1:]).strip()
+                rest = cells[2].split()
+                power = _num(rest[0]) if len(rest) >= 1 else None
+                temp = _num(rest[1]) if len(rest) >= 2 else None
+                if health == "Health":  # 表头行
+                    continue
+                rowa[npu] = {"health": health, "power": power,
+                             "temp": temp, "name": model}
+                apply_rowa(npu, 0)
+                apply_rowa(npu, 1)
+            continue
+
+        # -------- 进程行 --------
+        # npu-smi 25.x 进程表为 4 列（无 "Process id in container"），26.x 为 5 列
+        if len(cells) in (4, 5):
+            a, b = cells[0].split(), cells[1]
+            if len(a) >= 2 and a[0].isdigit() and a[1].isdigit() and b.isdigit():
+                npu, die, pid = int(a[0]), int(a[1]), int(b)
+                procs.append({
+                    "npu": npu, "die": die, "pid": pid,
+                    "name": cells[2],
+                    "mem": _num(cells[3]),
+                })
+    chip_list = [chips[k] for k in sorted(chips.keys())]
+    return version, chip_list, procs
+
+
+def _num(s):
+    try:
+        f = float(s)
+        return int(f) if f == int(f) else f
+    except (TypeError, ValueError):
+        return 0
+
+
+def parse_docker(text):
+    """解析 docker ps -a，返回 (running[], exited[])"""
+    running, exited = [], []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or "#" not in line:
+            continue
+        cols = line.split("#")
+        if len(cols) < 4:
+            continue
+        cid, name, status, image = cols[0], cols[1], cols[2], cols[3]
+        item = {
+            "id": cid, "short": cid[:12], "name": name,
+            "status": status, "image": image,
+        }
+        if status.startswith("Up"):
+            running.append(item)
+        else:
+            exited.append(item)
+    return running, exited
+
+
+def parse_proc_map(text, containers_by_id):
+    """把 Phase2 输出映射到容器。返回 {pid: {...}}"""
+    result = {}
+    for line in text.splitlines():
+        if not line.startswith("PIDREC|"):
+            continue
+        cols = line.split("|", 3)
+        if len(cols) < 4:
+            continue
+        pid = cols[1].strip()
+        comm = cols[2].strip()
+        cgroup = cols[3]
+        owner = ""
+        kind = ""
+        m = CGROUP_CID_RE.search(cgroup)
+        if m:
+            cid = m.group(1)
+            c = containers_by_id.get(cid)
+            if c:
+                owner = c["name"]
+                kind = "container"
+            else:
+                owner = "容器(未在列表中)"  # docker 已删但 cgroup 残留
+                kind = "container"
+        elif "kubepods" in cgroup:
+            owner = "K8s Pod"
+            kind = "k8s"
+        else:
+            owner = "宿主机进程"
+            kind = "host"
+        result[pid] = {"pid": pid, "comm": comm, "owner": owner, "kind": kind}
+    return result
+
+
+def check_server(ip, label):
+    t0 = time.time()
+    out = {
+        "ip": ip, "label": label, "ok": False, "error": "",
+        "hostname": "", "uptime": "", "loads": "",
+        "npu_version": "", "npu_ms": None, "problem": "", "npu_model": "",
+        "npu_soc": "",
+        "card_total": 0, "card_idle": 0, "card_busy": 0,
+        "chips": [], "npu_procs": [],
+        "containers_running": [], "containers_exited": [],
+        "docker_error": "", "duration_ms": 0,
+    }
+    ok, stdout, stderr = ssh_run(ip, PHASE1_CMD)
+    if not ok or "@@H" not in stdout:
+        out["error"] = friendly_ssh_error(stderr)
+        out["duration_ms"] = int((time.time() - t0) * 1000)
+        return out
+
+    sec = split_sections(stdout)
+    hl = sec["H"].splitlines()
+    out["hostname"] = hl[0].strip() if hl else ""
+    out["uptime"] = hl[1].strip() if len(hl) > 1 else ""
+    out["loads"] = sec["L"].splitlines()[0].strip() if sec["L"] else ""
+
+    ver, chips, procs = parse_npu(sec["N"])
+    out["npu_version"] = ver
+    out["chips"] = chips
+
+    # 芯片型号：优先取 /etc/vaws/host-info.json 的 soc（ascend910_9382 -> 9382），
+    # 取不到再退回 npu-smi Name 列（如 Ascend910）。
+    out["npu_soc"] = parse_soc(sec.get("S", ""))
+    sku = soc_sku(out["npu_soc"])
+    if sku:
+        out["npu_model"] = sku
+    else:
+        names = [c.get("name", "") for c in chips if c.get("name")]
+        if names:
+            out["npu_model"] = max(set(names), key=names.count)
+
+    # npu-smi 耗时（远端 date 差值，毫秒）
+    npu_ms = None
+    if sec["T"].strip():
+        try:
+            npu_ms = int(float(sec["T"].splitlines()[0].strip()))
+        except (ValueError, IndexError):
+            npu_ms = None
+    out["npu_ms"] = npu_ms
+
+    if "command not found" in sec["D"] or "docker" in sec["D"] and "#" not in sec["D"]:
+        if not any("#" in l for l in sec["D"].splitlines()):
+            out["docker_error"] = sec["D"].strip()[:200]
+    running, exited = parse_docker(sec["D"])
+    out["containers_running"] = running
+    out["containers_exited"] = exited
+
+    containers_by_id = {c["id"]: c for c in running + exited}
+
+    # Phase 2：解析 NPU 进程的 cgroup -> 容器
+    if procs:
+        pids = [str(p["pid"]) for p in procs]
+        cmd2 = (
+            "for p in " + " ".join(pids) + "; do "
+            "echo \"PIDREC|$p|$(cat /proc/$p/comm 2>/dev/null)|"
+            "$(xargs < /proc/$p/cgroup 2>/dev/null)\"; done"
+        )
+        ok2, stdout2, _ = ssh_run(ip, cmd2)
+        proc_map = parse_proc_map(stdout2, containers_by_id) if ok2 else {}
+        for p in procs:
+            info = proc_map.get(str(p["pid"]), {})
+            p["container"] = info.get("owner", "未解析")
+            p["kind"] = info.get("kind", "")
+    out["npu_procs"] = procs
+
+    # 卡（NPU 0-7）空闲统计：某张卡上两个 die 都没有进程即视为空闲
+    npu_ids = sorted({c["npu"] for c in chips})
+    busy_ids = {p["npu"] for p in procs}
+    out["card_total"] = len(npu_ids)
+    out["card_busy"] = len([n for n in npu_ids if n in busy_ids])
+    out["card_idle"] = out["card_total"] - out["card_busy"]
+
+    # 机器异常判定：npu-smi 超 20s 或压根没输出
+    if npu_ms is not None and npu_ms > NPU_SLOW_MS:
+        out["problem"] = "npu-smi 响应 %.0fs，超过 20s" % (npu_ms / 1000.0)
+    elif not chips:
+        out["problem"] = "npu-smi 无有效输出"
+
+    out["ok"] = True
+    out["duration_ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+# ----------------------------------------------------------------------------
+# 内嵌前端
+# ----------------------------------------------------------------------------
+PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NPU 巡检面板</title>
+<style>
+  :root{
+    --bg:#0d1117; --panel:#161b22; --panel2:#1c2230; --line:#2a3140;
+    --fg:#e6edf3; --dim:#8b949e; --acc:#58a6ff;
+    --ok:#3fb950; --warn:#d29922; --crit:#f85149; --busy:#a371f7;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);
+       font:13px/1.5 "Segoe UI","Microsoft YaHei",system-ui,sans-serif}
+  header{position:sticky;top:0;z-index:10;background:rgba(13,17,23,.94);
+         backdrop-filter:blur(6px);border-bottom:1px solid var(--line);
+         padding:12px 20px;display:flex;align-items:center;gap:16px;flex-wrap:wrap}
+  header h1{font-size:16px;margin:0;font-weight:600}
+  .stat{display:flex;gap:6px;align-items:baseline;color:var(--dim);font-size:12px}
+  .stat b{color:var(--fg);font-size:15px}
+  .spacer{flex:1}
+  button{background:var(--acc);color:#04121f;border:0;border-radius:6px;
+         padding:7px 14px;font-weight:600;cursor:pointer;font-size:12px}
+  button:disabled{opacity:.5;cursor:progress}
+  .wrap{padding:16px 20px 48px;max-width:1600px;margin:0 auto}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+        margin-bottom:16px;overflow:hidden}
+  .chead{display:flex;align-items:center;gap:10px;padding:10px 14px;
+         background:var(--panel2);border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
+  .dot.on{background:var(--ok)} .dot.off{background:var(--crit)}
+  .dot.warn{background:var(--warn)}
+  .ip{font-weight:700;font-size:14px}
+  .lbl{color:var(--dim)}
+  .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
+       color:var(--dim)}
+  .cbody{padding:12px 14px}
+  .grid{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+  @media(max-width:1200px){.grid{grid-template-columns:repeat(4,1fr)}}
+  .chip{background:#0f141c;border:1px solid var(--line);border-radius:8px;
+        padding:7px 8px;position:relative}
+  .chip.busy{border-color:var(--busy);box-shadow:0 0 0 1px rgba(163,113,247,.35) inset}
+  .chip.crit{border-color:var(--crit)}
+  .chip.warn{border-color:var(--warn)}
+  .chip .top{display:flex;justify-content:space-between;font-size:11px;color:var(--dim)}
+  .chip .phy{font-weight:700;color:var(--fg)}
+  .bar{height:6px;background:#232a36;border-radius:4px;margin-top:6px;overflow:hidden}
+  .bar > i{display:block;height:100%;background:var(--acc)}
+  .chip.busy .bar > i{background:var(--busy)}
+  .chip .meta{font-size:11px;color:var(--dim);margin-top:4px;
+              display:flex;justify-content:space-between}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--dim);font-weight:600;background:#12171f}
+  tr:last-child td{border-bottom:0}
+  .sec-title{margin:16px 0 6px;font-size:13px;color:var(--acc);font-weight:600}
+  .sec-title:first-child{margin-top:2px}
+  .badge{font-size:11px;padding:1px 7px;border-radius:10px;white-space:nowrap;
+         display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;
+         vertical-align:middle}
+  .b-cont{background:rgba(163,113,247,.16);color:#c9a8ff;border:1px solid rgba(163,113,247,.4)}
+  .b-host{background:rgba(139,148,158,.15);color:#adbac7;border:1px solid var(--line)}
+  .b-k8s{background:rgba(88,166,255,.15);color:#8cc5ff;border:1px solid rgba(88,166,255,.4)}
+  .b-mine{background:rgba(63,185,80,.15);color:#6ee787;border:1px solid rgba(63,185,80,.4)}
+  .b-other{background:rgba(139,148,158,.12);color:#adbac7;border:1px solid var(--line)}
+  /* 容器名过长时截断，避免撑破表格 / 分组框 */
+  .cname{max-width:360px}
+  .cname-wrap{display:flex;align-items:center;gap:6px;min-width:0}
+  .cname-wrap .badge{min-width:0}
+  .grp-left .badge{min-width:0}
+  .hl{background:rgba(163,113,247,.10)}
+  .row-mine{background:rgba(63,185,80,.10)}
+  select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
+         border-radius:6px;padding:5px 8px;font-size:12px;cursor:pointer}
+  .muted{color:var(--dim)}
+  details summary{cursor:pointer;color:var(--dim);padding:4px 0}
+  .err{color:var(--crit);padding:6px 0}
+  .loading{color:var(--dim);padding:40px;text-align:center}
+  .foot{color:var(--dim);font-size:11px;text-align:center;padding:8px}
+  .mono{font-family:Consolas,"Cascadia Mono",monospace}
+  .board{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:18px}
+  @media(max-width:1200px){.board{grid-template-columns:repeat(3,1fr)}}
+  @media(max-width:640px){.board{grid-template-columns:repeat(2,1fr)}}
+  .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+        padding:10px 12px;border-left:3px solid var(--line);min-width:0;
+        cursor:grab;user-select:none}
+  .tile:active{cursor:grabbing}
+  .tile.dragging{opacity:.35}
+  .tile.drag-over{outline:2px dashed var(--acc);outline-offset:2px}
+  .tile.ok{border-left-color:var(--ok)}
+  .tile.full{border-left-color:var(--busy)}
+  .tile.bad{border-left-color:var(--crit);background:rgba(248,81,73,.07)}
+  .tile.pend{border-left-color:var(--acc);opacity:.7}
+  .tile .t-ip{font-weight:700;font-size:13px}
+  .tile .t-host{color:var(--dim);font-size:11px;margin-top:1px;
+                white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tile .t-num{font-size:26px;font-weight:700;line-height:1.15;margin-top:6px;color:var(--ok)}
+  .tile .t-tot{font-size:14px;color:var(--dim);font-weight:400}
+  .tile.full .t-num{color:var(--busy)} .tile.bad .t-num{color:var(--crit)}
+  .tile .t-lb{font-size:11px;color:var(--dim)}
+  .tile .t-prob{font-size:11px;color:var(--crit);margin-top:5px}
+  button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
+  button.mini{padding:4px 9px;font-size:11px;font-weight:500}
+  .overlay{position:fixed;inset:0;background:rgba(1,4,9,.72);display:none;
+           align-items:flex-start;justify-content:center;z-index:50;
+           padding:40px 16px;overflow:auto}
+  .overlay.show{display:flex}
+  .modal{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+         width:100%;max-width:820px;box-shadow:0 16px 48px rgba(0,0,0,.5)}
+  .modal .mhead{display:flex;align-items:center;gap:10px;padding:14px 16px;
+                border-bottom:1px solid var(--line)}
+  .modal .mhead h2{margin:0;font-size:15px}
+  .modal .mbody{padding:14px 16px}
+  .modal .mfoot{padding:12px 16px;border-top:1px solid var(--line);
+                color:var(--dim);font-size:11px;line-height:1.7}
+  .addrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+  input[type=text]{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
+                   border-radius:6px;padding:6px 9px;font-size:12px;min-width:0}
+  input.mine-in{width:112px;padding:4px 8px}
+  td.ops{white-space:nowrap}
+  td.ops button+button{margin-left:6px}
+  .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px}
+  .sw input{accent-color:var(--ok);width:15px;height:15px;cursor:pointer}
+  tr.dim-row{opacity:.45}
+  /* 卡占用 → 容器归属：大括号分组 */
+  .grp{display:flex;align-items:center;gap:8px;margin-bottom:8px;padding:8px 10px;
+       background:#0f141c;border:1px solid var(--line);border-radius:8px}
+  .grp-mine{border-color:rgba(63,185,80,.45);background:rgba(63,185,80,.07)}
+  .grp-left{flex:0 0 auto;width:196px;display:flex;flex-direction:column;gap:6px}
+  .g-cards{font-size:11px;color:var(--dim);line-height:1.65}
+  .brace{flex:0 0 16px;color:var(--acc)}
+  .grp-right{flex:1;min-width:0;display:flex;flex-direction:column;gap:4px}
+  .gi{display:flex;align-items:baseline;gap:10px;font-size:12px;line-height:20px;padding:2px 0}
+  .gi-card{flex:0 0 96px;font-weight:600}
+  .gi-pid{flex:0 0 86px;color:var(--dim)}
+  .gi-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .gi-mem{flex:0 0 84px;text-align:right;color:var(--dim)}
+  details.sec{margin-top:14px}
+  details.sec > summary{cursor:pointer;color:var(--acc);font-weight:600;font-size:13px;
+                        padding:4px 0;list-style:none}
+  details.sec > summary::-webkit-details-marker{display:none}
+  details.sec > summary::before{content:"\25B8";color:var(--dim);margin-right:4px}
+  details.sec[open] > summary::before{content:"\25BE"}
+  /* 设备备注：可编辑输入框（需置于 input[type=text] 之后以覆盖宽度） */
+  input.lbl-in{width:100%;box-sizing:border-box;font-size:12px;padding:5px 8px}
+  /* 顶部轻提示 */
+  .toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%) translateY(16px);
+         background:#1b2432;color:var(--fg);border:1px solid var(--acc);border-radius:8px;
+         padding:9px 16px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.45);
+         opacity:0;pointer-events:none;transition:opacity .22s ease,transform .22s ease;z-index:99}
+  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+</head>
+<body>
+<header>
+  <h1>NPU 巡检面板</h1>
+  <div class="stat"><span>在线</span><b id="s-on">-</b></div>
+  <div class="stat"><span>空闲卡</span><b id="s-idle" style="color:var(--ok)">-</b></div>
+  <div class="stat"><span>被占用卡</span><b id="s-busy">-</b></div>
+  <div class="stat"><span>异常机器</span><b id="s-bad" style="color:var(--crit)">-</b></div>
+  <div class="stat"><span>Critical</span><b id="s-crit">-</b></div>
+  <div class="stat"><span>运行容器</span><b id="s-cont">-</b></div>
+  <div class="stat"><span>NPU 进程</span><b id="s-proc">-</b></div>
+  <div class="stat"><span>我的进程</span><b id="s-mine" style="color:var(--ok)">-</b></div>
+  <div class="spacer"></div>
+  <div class="stat"><span>检查于</span><b id="s-time" class="mono">-</b></div>
+  <div class="stat"><span>自动刷新</span>
+    <select id="auto" title="自动刷新间隔">
+      <option value="0">关闭</option>
+      <option value="15">15s</option>
+      <option value="20">20s</option>
+      <option value="30">30s</option>
+      <option value="60">60s</option>
+      <option value="300">5min</option>
+    </select>
+  </div>
+  <div class="stat"><span>我的工号</span>
+    <input id="mine" class="mine-in" type="text" placeholder="如 工号/姓名"
+      title="用于在容器 / NPU 进程上标记「我的」（回车或失焦自动保存）"
+      onchange="saveMineKey(this.value)"
+      onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+  </div>
+  <button id="btn" onclick="check()">刷新 / 重新检查</button>
+  <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
+</header>
+<div class="wrap" id="wrap">
+  <div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>
+</div>
+<div class="foot">只读巡检：仅执行 hostname / uptime / npu-smi info / docker ps -a / cat /proc/&lt;pid&gt;/cgroup …，不做任何变更、不触碰任何容器。npu-smi 响应超过 20s 判定该机器存在问题。</div>
+
+<div class="toast" id="toast"></div>
+
+<div class="overlay" id="dev-overlay">
+  <div class="modal">
+    <div class="mhead">
+      <h2>设备管理</h2>
+      <span class="spacer"></span>
+      <button class="mini ghost" onclick="closeDevices()">关闭</button>
+    </div>
+    <div class="mbody">
+      <div class="addrow">
+        <span class="muted" style="font-size:12px">SSH 用户</span>
+        <input type="text" id="ssh-user" placeholder="root" style="width:120px"
+          title="登录远端使用的用户名（默认 root）"
+          onchange="saveSshSetting()"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+        <span class="muted" style="font-size:12px">私钥</span>
+        <input type="text" id="ssh-key" placeholder="留空则自动探测 ~/.ssh/id_ed25519 等"
+          style="flex:1;min-width:220px"
+          title="本机 SSH 私钥路径；留空则自动探测"
+          onchange="saveSshSetting()"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
+      </div>
+      <div class="addrow">
+        <input type="text" id="dev-ip" placeholder="IP 或主机名，如 10.246.63.24" style="flex:1.2;min-width:180px">
+        <input type="text" id="dev-label" placeholder="备注（可选）" style="flex:1;min-width:140px">
+        <button id="dev-addbtn" onclick="addDevice()">添加并配置公钥</button>
+      </div>
+      <div id="dev-msg" class="muted" style="margin-bottom:10px"></div>
+      <table><thead><tr>
+        <th style="width:120px">状态</th><th>IP</th><th>备注</th><th style="width:150px">操作</th>
+      </tr></thead><tbody id="dev-list"></tbody></table>
+    </div>
+    <div class="mfoot">
+      连接一律使用公钥认证，用户名与私钥可在此配置（留空默认 root / 自动探测本机 ~/.ssh）。<br>
+      新增设备时仅弹出本地 cmd 窗口让您输入一次临时密码以写入公钥，<b>本面板不保存任何密码</b>（清单只记录 IP / 备注 / 是否启用）。<br>
+      「修改密码」＝重新弹出 cmd 窗口输入该机登录密码，用于重新认证并重装公钥（同样不保存密码）。<br>
+      公钥：<span class="mono" id="dev-pub">-</span><br>
+      清单文件：<span class="mono" id="dev-file">-</span>
+    </div>
+  </div>
+</div>
+
+<script>
+function esc(s){return (s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
+
+// 轻提示：底部弹出「保存成功」等，短暂停留后自动消失
+let toastTimer = null;
+function showToast(msg){
+  const el = document.getElementById("toast");
+  if(!el) return;
+  el.textContent = msg;
+  el.classList.add("show");
+  if(toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=>el.classList.remove("show"), 1800);
+}
+
+// 判断是否为自己的（容器名或进程名一般会带工号）
+// 工号可在顶部「我的工号」里修改，持久化在服务端；为空时不标记。
+let MINE_KEY = "";
+function isMine(s){ return MINE_KEY ? String(s==null?"":s).indexOf(MINE_KEY) >= 0 : false; }
+function mineTag(txt){ return `<span class="badge b-mine">★ ${esc(txt||"我的")}</span>`; }
+
+function serverProblem(s){
+  if(!s.ok) return s.error || "连接失败";
+  return s.problem || "";
+}
+
+function renderBoard(){
+  const tiles = META.map(m=>{
+    const s = STATE[m.ip];
+    if(!s){
+      return `<div class="tile pend" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
+        <div class="t-ip mono">${esc(m.ip)}</div>
+        <div class="t-lb">检查中…</div></div>`;
+    }
+    const prob = serverProblem(s);
+    const probShort = prob ? prob.split(/[：，]/)[0] : "";
+    const host = s.hostname?`<div class="t-host mono">${esc(s.hostname)}</div>`:"";
+    const model = s.npu_model?`<div class="t-host mono" title="${esc(s.npu_soc||s.npu_model)}">NPU ${esc(s.npu_model)}</div>`:"";
+    let num;
+    if(s.ok && s.card_total>0){
+      num = `<div class="t-num">${s.card_idle}<span class="t-tot">/${s.card_total}</span></div>
+             <div class="t-lb">空闲卡</div>`;
+    }else{
+      num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
+    }
+    const cls = prob ? "bad" : ((s.ok && s.card_total>0 && s.card_idle===0) ? "full" : "ok");
+    return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
+      <div class="t-ip mono">${esc(s.ip)}</div>
+      ${host}
+      ${model}
+      ${num}
+      ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
+    </div>`;
+  }).join("");
+  return `<div class="board">${tiles}</div>`;
+}
+
+function ownerBadge(kind, owner){
+  if(kind==="container") return `<span class="badge b-cont" title="${esc(owner)}">容器 ${esc(owner)}</span>`;
+  if(kind==="k8s") return `<span class="badge b-k8s">K8s Pod</span>`;
+  if(kind==="host") return `<span class="badge b-host">宿主机进程（非容器）</span>`;
+  return `<span class="badge b-other">未解析</span>`;
+}
+
+// 唯一 die 数（同一 die 上多个进程只算 1 个 die 被占用）
+function uniqDies(procs){ return new Set(procs.map(p=>p.npu+":"+p.die)).size; }
+
+function chipCell(c, procsByChip){
+  const busy = procsByChip[c.npu+":"+c.die] && procsByChip[c.npu+":"+c.die].length>0;
+  let cls="chip";
+  if(busy) cls+=" busy";
+  else if(c.health==="Critical") cls+=" crit";
+  else if(c.health==="Warning") cls+=" warn";
+  const pct = c.hbm_tot>0 ? Math.min(100, c.hbm_use/c.hbm_tot*100) : 0;
+  const color = busy? "" : (c.health==="Critical"?"#f85149":(c.health==="Warning"?"#d29922":""));
+  const barStyle = color? `style="background:${color}"`:"";
+  const resid = (!busy && c.hbm_use>0);
+  return `<div class="${cls}">
+     <div class="top"><span class="phy">NPU${c.npu}·die${c.die}</span>
+       <span>${esc(c.health||"-")}</span></div>
+     <div class="bar"><i ${barStyle} style="width:${pct.toFixed(1)}%"></i></div>
+     <div class="meta"><span>AICore ${c.aicore}%</span>
+       <span>${c.hbm_use}/${c.hbm_tot}MB${resid?' <span style="color:#d29922">残留</span>':''}</span></div>
+  </div>`;
+}
+
+function procGroups(procs){
+  if(!procs.length) return `<div class="muted" style="padding:2px 0 10px">无正在运行的 NPU 进程（所有卡空闲）</div>`;
+  const map = new Map();
+  procs.forEach(p=>{
+    const key = (p.kind||"") + "|" + (p.container||"未解析");
+    if(!map.has(key)) map.set(key, {kind:p.kind||"", owner:p.container||"未解析", items:[]});
+    map.get(key).items.push(p);
+  });
+  const arr = [...map.values()];
+  const mineOf = g => isMine(g.owner) || g.items.some(x=>isMine(x.name));
+  arr.sort((a,b)=>(mineOf(b)?1:0)-(mineOf(a)?1:0));
+  return arr.map(g=>{
+    const items = g.items.slice().sort((a,b)=>a.npu-b.npu || a.die-b.die);
+    const cards = [...new Set(items.map(p=>p.npu))].sort((a,b)=>a-b);
+    const mine = mineOf(g);
+    const h = Math.max(26, items.length*24 + (items.length-1)*4);
+    const rows = items.map(p=>`<div class="gi mono">
+        <span class="gi-card">NPU${p.npu}·die${p.die}</span>
+        <span class="gi-pid">pid ${esc(p.pid)}</span>
+        <span class="gi-name" title="${esc(p.name)}">${esc(p.name)}</span>
+        <span class="gi-mem">${p.mem} MB</span>
+      </div>`).join("");
+    return `<div class="grp${mine?' grp-mine':''}">
+      <div class="grp-left">
+        ${ownerBadge(g.kind, g.owner)}${mine?' '+mineTag('我的'):''}
+        <div class="g-cards">占用 <b style="color:var(--fg)">${cards.length}</b> 张卡：${cards.map(c=>'NPU'+c).join('、')}<br>共 ${uniqDies(items)} 个 die / ${items.length} 个进程</div>
+      </div>
+      <svg class="brace" width="16" height="${h}" viewBox="0 0 16 100" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M15,1 C8,1 11,5 11,13 L11,37 C11,45 7,47 1,50 C7,53 11,55 11,63 L11,87 C11,95 8,99 15,99"
+              fill="none" stroke="currentColor" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
+      </svg>
+      <div class="grp-right">${rows}</div>
+    </div>`;
+  }).join("");
+}
+
+function contRows(list){
+  if(!list.length) return `<tr><td colspan="4" class="muted">无</td></tr>`;
+  return list.map(c=>{
+    const mine=isMine(c.name);
+    return `<tr class="${mine?'row-mine':''}">
+      <td class="cname"><div class="cname-wrap"><span class="badge ${mine?'b-mine':'b-other'}" title="${esc(c.name)}">${esc(c.name)}</span>${mine?' '+mineTag('我的'):''}</div></td>
+      <td class="mono muted">${esc(c.short)}</td>
+      <td>${esc(c.status)}</td>
+      <td class="muted" title="${esc(c.image)}">${esc(c.image.length>52?c.image.slice(0,52)+'…':c.image)}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderServer(s){
+  let dot;
+  if(!s.ok) dot = `<span class="dot off"></span>`;
+  else if(s.problem) dot = `<span class="dot warn"></span>`;
+  else dot = `<span class="dot on"></span>`;
+  let body;
+  if(!s.ok){
+    body = `<div class="cbody"><div class="err">${esc(s.error||"连接失败")}</div></div>`;
+  }else{
+    const procsByChip={};
+    s.npu_procs.forEach(p=>{
+      const k=p.npu+":"+p.die; (procsByChip[k]=procsByChip[k]||[]).push(p);
+    });
+    const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
+    body = `<div class="cbody">
+      <div class="sec-title">芯片状态（8 卡 × 2 die = 16）</div>
+      <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
+      <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
+      ${procGroups(s.npu_procs)}
+      <details class="sec"><summary>运行中的容器（${s.containers_running.length}）</summary>
+      <table><thead><tr><th>容器名</th><th>ID</th><th>状态</th><th>镜像</th></tr></thead>
+      <tbody>${contRows(s.containers_running)}</tbody></table></details>
+      ${s.docker_error?`<div class="err">docker 异常：${esc(s.docker_error)}</div>`:""}
+      ${s.containers_exited.length?`<details class="sec"><summary>已退出 / 停止的容器（${s.containers_exited.length}）</summary>
+        <table><thead><tr><th>容器名</th><th>ID</th><th>状态</th><th>镜像</th></tr></thead>
+        <tbody>${contRows(s.containers_exited)}</tbody></table></details>`:""}
+    </div>`;
+  }
+  return `<div class="card">
+    <div class="chead">
+      ${dot}
+      <span class="ip mono">${esc(s.ip)}</span>
+      <span class="lbl">${esc(s.label)}</span>
+      ${s.hostname?`<span class="tag mono">${esc(s.hostname)}</span>`:""}
+      ${s.npu_model?`<span class="tag mono" title="NPU 芯片型号${s.npu_soc?'：'+esc(s.npu_soc):''}">${esc(s.npu_model)}</span>`:""}
+      ${s.uptime?`<span class="tag">${esc(s.uptime)}</span>`:""}
+      ${s.loads?`<span class="tag mono">load ${esc(s.loads)}</span>`:""}
+      ${s.npu_version?`<span class="tag mono">npu-smi ${esc(s.npu_version)}</span>`:""}
+      ${(s.npu_ms!=null)?`<span class="tag mono" ${s.npu_ms>20000?'style="color:#f85149;border-color:#f85149"':''}>耗时 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
+      ${s.problem?`<span class="tag" style="color:#f85149;border-color:#f85149">⚠ ${esc(s.problem)}</span>`:""}
+      <span class="spacer"></span>
+      ${s.ok?`<span class="tag">${s.duration_ms} ms</span>`:""}
+    </div>
+    ${body}
+  </div>`;
+}
+
+const STATE = {};   // ip -> 服务器结果；不存在表示尚未返回
+let META = [];
+
+function summary(){
+  let on=0,idleCards=0,busyCards=0,crit=0,cont=0,proc=0,mine=0,pending=0,bad=0;
+  META.forEach(m=>{
+    const s=STATE[m.ip];
+    if(!s){pending++;return;}
+    if(!s.ok){bad++;return;}
+    if(serverProblem(s)) bad++;
+    on++;
+    cont += s.containers_running.length;
+    proc += s.npu_procs.length;
+    s.npu_procs.forEach(p=>{ if(isMine(p.container)||isMine(p.name)) mine++; });
+    idleCards += s.card_idle || 0;
+    busyCards += s.card_busy || 0;
+    s.chips.forEach(c=>{ if(c.health==="Critical") crit++; });
+  });
+  document.getElementById("s-on").textContent = on + (pending?(" / "+META.length+"（"+pending+" 检查中）"):"");
+  document.getElementById("s-idle").textContent = idleCards;
+  document.getElementById("s-busy").textContent = busyCards;
+  document.getElementById("s-bad").textContent = bad;
+  document.getElementById("s-crit").textContent = crit;
+  document.getElementById("s-cont").textContent = cont;
+  document.getElementById("s-proc").textContent = proc;
+  document.getElementById("s-mine").textContent = mine;
+}
+
+function skeletonCard(m){
+  return `<div class="card">
+    <div class="chead"><span class="dot" style="background:#58a6ff"></span>
+      <span class="ip mono">${esc(m.ip)}</span>
+      <span class="lbl">${esc(m.label)}</span>
+      <span class="spacer"></span><span class="tag">检查中…</span></div>
+    <div class="cbody"><div class="loading">正在检查…</div></div></div>`;
+}
+
+function renderAll(){
+  document.getElementById("wrap").innerHTML =
+    renderBoard() +
+    META.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
+  summary();
+}
+
+let running = false;
+let pendingRecheck = false;
+let autoTimer = null;
+
+// 自动刷新：读间隔 -> 持久化到服务端（重启保留）-> 重置定时器
+async function scheduleAuto(persist){
+  const sel = document.getElementById("auto");
+  const secs = parseInt(sel.value, 10) || 0;
+  if(autoTimer){ clearInterval(autoTimer); autoTimer = null; }
+  if(secs > 0){
+    autoTimer = setInterval(()=>{ if(!running) check(); }, secs*1000);
+  }
+  if(persist){
+    try{
+      const r = await fetch("/api/devices",{method:"POST",
+        headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({action:"settings", auto_refresh:secs})});
+      const j = await r.json();
+      showToast(j.ok ? "设置已保存" : (j.message||"保存失败"));
+    }catch(e){ showToast("保存失败：" + e.message); }
+  }
+  return secs;
+}
+
+// 应用服务端持久化的自动刷新设置（不触发保存）
+function applyAutoSetting(secs){
+  const sel = document.getElementById("auto");
+  const v = String(secs);
+  if([...sel.options].some(o=>o.value===v)) sel.value = v;
+}
+
+// 应用服务端持久化的设置（自动刷新间隔 + 我的工号 + SSH 用户/私钥）
+function applySettings(st){
+  if(!st) return;
+  applyAutoSetting(st.auto_refresh);
+  if(typeof st.mine_key === "string"){
+    MINE_KEY = st.mine_key;
+    const el = document.getElementById("mine");
+    if(el) el.value = st.mine_key;
+  }
+  const su = document.getElementById("ssh-user");
+  if(su && typeof st.ssh_user === "string") su.value = st.ssh_user;
+  const sk = document.getElementById("ssh-key");
+  if(sk && typeof st.ssh_key === "string") sk.value = st.ssh_key;
+}
+
+// 重新拉取启用设备清单；已不在清单里的结果立即丢弃（屏蔽 / 删除后立刻从页面消失）
+async function refreshMeta(){
+  const meta = await (await fetch("/api/servers",{cache:"no-store"})).json();
+  META = meta.servers;
+  const ips = new Set(META.map(m=>m.ip));
+  Object.keys(STATE).forEach(ip=>{ if(!ips.has(ip)) delete STATE[ip]; });
+  return META;
+}
+
+async function check(){
+  if(running){ pendingRecheck = true; return; }
+  running = true; pendingRecheck = false;
+  const btn=document.getElementById("btn");
+  btn.disabled=true; btn.textContent="检查中…";
+  if(!Object.keys(STATE).length){
+    document.getElementById("wrap").innerHTML =
+      `<div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>`;
+  }
+  try{
+    await refreshMeta();
+    renderAll();
+    await Promise.all(META.map(async m=>{
+      try{
+        const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
+        const d = await r.json();
+        STATE[m.ip]=d.server;
+        document.getElementById("s-time").textContent = d.checked_at;
+      }catch(e){
+        STATE[m.ip]={ok:false, ip:m.ip, label:m.label, error:String(e),
+          chips:[], npu_procs:[], containers_running:[], containers_exited:[],
+          hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
+          card_total:0, card_idle:0, card_busy:0, duration_ms:0};
+      }
+      renderAll();
+    }));
+  }catch(e){
+    document.getElementById("wrap").innerHTML =
+      `<div class="card"><div class="cbody err">请求失败：${esc(e)}</div></div>`;
+  }finally{
+    running = false;
+    btn.disabled=false; btn.textContent="刷新 / 重新检查";
+    if(pendingRecheck){ pendingRecheck=false; check(); }
+  }
+}
+
+// ---------------- 设备管理 ----------------
+let DEVICES = [];
+let DEV_PUB = "";
+
+function openDevices(){
+  document.getElementById("dev-overlay").classList.add("show");
+  document.getElementById("dev-msg").textContent = "";
+  reloadDevices();
+}
+function closeDevices(){ document.getElementById("dev-overlay").classList.remove("show"); }
+
+async function reloadDevices(){
+  try{
+    const d = await (await fetch("/api/devices",{cache:"no-store"})).json();
+    DEVICES = d.devices || [];
+    DEV_PUB = d.pub || "";
+    if(d.settings) applySettings(d.settings);
+    renderDevices();
+  }catch(e){
+    document.getElementById("dev-list").innerHTML =
+      `<tr><td colspan="4" class="err">加载失败：${esc(e)}</td></tr>`;
+  }
+}
+
+function renderDevices(){
+  const rows = DEVICES.length ? DEVICES.map(d=>`
+    <tr class="${d.enabled?'':'dim-row'}">
+      <td><label class="sw"><input type="checkbox" ${d.enabled?'checked':''}
+          onchange="toggleDevice('${esc(d.ip)}', this.checked)">${d.enabled?'启用':'已屏蔽'}</label></td>
+      <td class="mono">${esc(d.ip)}</td>
+      <td><input class="lbl-in" type="text" value="${esc(d.label||'')}" placeholder="备注（可直接修改）"
+          onchange="updateLabel('${esc(d.ip)}', this.value)"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
+      <td class="ops"><button class="mini ghost" onclick="rekeyDevice('${esc(d.ip)}')"
+            title="重新弹出 cmd 窗口，输入该机登录密码以重新写入公钥">修改密码</button><button class="mini ghost" onclick="removeDevice('${esc(d.ip)}')">删除</button></td>
+    </tr>`).join("") : `<tr><td colspan="4" class="muted">暂无设备</td></tr>`;
+  document.getElementById("dev-list").innerHTML = rows;
+  document.getElementById("dev-pub").textContent = DEV_PUB || "-";
+}
+
+async function postDevice(body){
+  const r = await fetch("/api/devices",{method:"POST",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+  return await r.json();
+}
+
+async function addDevice(){
+  const ip = document.getElementById("dev-ip").value.trim();
+  const label = document.getElementById("dev-label").value.trim();
+  const msg = document.getElementById("dev-msg");
+  if(!ip){ msg.textContent = "请输入 IP 或主机名"; return; }
+  const b = document.getElementById("dev-addbtn");
+  b.disabled=true; b.textContent="添加中…";
+  try{
+    const r = await postDevice({action:"add", ip, label});
+    DEVICES = r.devices || DEVICES;
+    renderDevices();
+    if(r.ok){
+      document.getElementById("dev-ip").value="";
+      document.getElementById("dev-label").value="";
+      msg.textContent = "已加入清单，并已尝试弹出 cmd 窗口安装公钥。"
+        + (r.bat? ` 若未弹出，可手动运行：${r.bat}` : "");
+      showToast("已加入清单并保存");
+    }else{
+      msg.textContent = "添加失败：" + (r.message||"");
+    }
+  }catch(e){ msg.textContent = "添加失败：" + e; }
+  finally{ b.disabled=false; b.textContent="添加并配置公钥"; }
+}
+
+async function removeDevice(ip){
+  if(!confirm("确认从清单删除设备 "+ip+" ？\n（只从面板清单移除，不会影响该机器上的任何容器/进程）")) return;
+  await postDevice({action:"remove", ip});
+  await reloadDevices();
+  await refreshMeta();   // 立即从主页面移除
+  renderAll();
+  showToast("已删除并保存");
+  check();
+}
+
+async function toggleDevice(ip, enabled){
+  await postDevice({action:"toggle", ip, enabled});
+  await reloadDevices();
+  await refreshMeta();   // 屏蔽 / 恢复立即反映到主页面
+  renderAll();
+  showToast(enabled ? "已启用并保存" : "已屏蔽并保存");
+  check();
+}
+
+// 修改设备备注（持久化，重启保留）
+async function updateLabel(ip, label){
+  try{
+    const r = await postDevice({action:"update", ip, label});
+    if(!r.ok){ showToast(r.message||"保存失败"); return; }
+    DEVICES = r.devices || DEVICES;
+    const m = META.find(x=>x.ip===ip); if(m) m.label = label;
+    if(STATE[ip]) STATE[ip].label = label;   // 卡片标题里的备注立即更新
+    renderDevices();
+    renderAll();
+    showToast("备注已保存");
+  }catch(e){ showToast("保存失败：" + e.message); }
+}
+
+// 修改「我的工号」：持久化到服务端，立即刷新「我的」标记
+async function saveMineKey(v){
+  const mk = String(v||"").trim();
+  if(mk.length > 64){ showToast("工号过长（最多 64 字符）"); return; }
+  try{
+    const r = await postDevice({action:"settings", mine_key: mk});
+    if(!r.ok){ showToast(r.message||"保存失败"); return; }
+    MINE_KEY = mk;
+    renderAll();       // 主页面「我的进程 / ★我的」标记立即更新
+    renderDevices();
+    showToast(mk ? "工号已保存" : "已清空工号（不再标记「我的」）");
+  }catch(e){ showToast("保存失败：" + e.message); }
+}
+
+// 保存 SSH 用户 / 私钥（持久化到服务端；留空表示用默认 root / 自动探测）
+async function saveSshSetting(){
+  const u = (document.getElementById("ssh-user").value||"").trim() || "root";
+  const k = (document.getElementById("ssh-key").value||"").trim();
+  const msg = document.getElementById("dev-msg");
+  try{
+    const r = await postDevice({action:"settings", ssh_user: u, ssh_key: k});
+    if(!r.ok){ if(msg) msg.textContent = r.message||"保存失败"; showToast(r.message||"保存失败"); return; }
+    if(r.settings) applySettings(r.settings);
+    if(typeof r.pub === "string"){ DEV_PUB = r.pub; document.getElementById("dev-pub").textContent = DEV_PUB || "-"; }
+    if(msg) msg.textContent = "SSH 设置已保存。";
+    showToast("SSH 设置已保存");
+  }catch(e){ if(msg) msg.textContent = "保存失败：" + e; showToast("保存失败：" + e.message); }
+}
+
+// 重新认证：重新弹出 cmd 窗口，输入该机登录密码重装公钥（不保存密码）
+async function rekeyDevice(ip){
+  if(!confirm("将重新弹出 cmd 窗口，输入 "+ip+" 的登录密码以重新写入公钥。\n\n继续？")) return;
+  const msg = document.getElementById("dev-msg");
+  try{
+    const r = await postDevice({action:"rekey", ip});
+    DEVICES = r.devices || DEVICES;
+    renderDevices();
+    if(r.ok){
+      msg.textContent = "已弹出 cmd 窗口，请输入该机登录密码重新认证。"
+        + (r.bat ? ` 若未弹出，可手动运行：${r.bat}` : "");
+      showToast("已弹出认证窗口");
+    }else{
+      msg.textContent = "操作失败：" + (r.message||"");
+      showToast(r.message||"操作失败");
+    }
+  }catch(e){ msg.textContent = "操作失败：" + e; }
+}
+
+// ---------------- 看板拖动排序（下方卡片联动同一顺序） ----------------
+let dragIp = null;
+function clearDragMarks(){
+  document.querySelectorAll(".tile.drag-over,.tile.dragging")
+    .forEach(x=>x.classList.remove("drag-over","dragging"));
+}
+document.addEventListener("dragstart", e=>{
+  const t = e.target.closest && e.target.closest(".tile");
+  if(!t) return;
+  dragIp = t.dataset.ip;
+  t.classList.add("dragging");
+  if(e.dataTransfer){ e.dataTransfer.effectAllowed="move"; try{e.dataTransfer.setData("text/plain", dragIp);}catch(_){} }
+});
+document.addEventListener("dragover", e=>{
+  const t = e.target.closest && e.target.closest(".tile");
+  if(!t || !dragIp) return;
+  e.preventDefault();
+  if(e.dataTransfer) e.dataTransfer.dropEffect="move";
+  document.querySelectorAll(".tile.drag-over").forEach(x=>x.classList.remove("drag-over"));
+  if(t.dataset.ip !== dragIp) t.classList.add("drag-over");
+});
+document.addEventListener("dragleave", e=>{
+  const t = e.target.closest && e.target.closest(".tile");
+  if(t) t.classList.remove("drag-over");
+});
+document.addEventListener("dragend", ()=>{ clearDragMarks(); dragIp=null; });
+document.addEventListener("drop", async e=>{
+  const t = e.target.closest && e.target.closest(".tile");
+  clearDragMarks();
+  if(!t || !dragIp) return;
+  e.preventDefault();
+  const targetIp = t.dataset.ip;
+  const from = META.findIndex(m=>m.ip===dragIp);
+  const to = META.findIndex(m=>m.ip===targetIp);
+  dragIp = null;
+  if(from<0 || to<0 || from===to) return;
+  const [mv] = META.splice(from,1);
+  META.splice(to,0,mv);
+  renderAll();   // 看板与下方卡片同源，顺序一起变
+  try{
+    const r = await fetch("/api/devices",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"reorder", order: META.map(m=>m.ip)})});
+    const j = await r.json();
+    showToast(j.ok ? "顺序已保存" : (j.message||"保存失败"));
+  }catch(e){ showToast("保存失败：" + e.message); }
+});
+
+// 初始化：从服务端恢复持久化设置（自动刷新间隔，重启保留）并首次检查
+(async function(){
+  const sel = document.getElementById("auto");
+  sel.addEventListener("change", ()=>scheduleAuto(true));
+  // 弹窗：点击遮罩或按 Esc 关闭
+  const ov = document.getElementById("dev-overlay");
+  ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
+  document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeDevices(); });
+  try{
+    const d = await (await fetch("/api/devices",{cache:"no-store"})).json();
+    if(d && d.settings) applySettings(d.settings);
+  }catch(e){}
+  scheduleAuto(false);
+  check();
+})();
+
+</script>
+</body>
+</html>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _send(self, code, ctype, body):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/api/servers":
+            data = json.dumps(
+                {"servers": [{"ip": d["ip"], "label": d["label"]}
+                             for d in enabled_devices()]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            self._send(200, "application/json; charset=utf-8", data)
+        elif path == "/api/devices":
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps({"devices": load_devices(),
+                                   "settings": load_settings(),
+                                   "file": DEVICES_FILE,
+                                   "pub": pubkey_path() or "",
+                                   "ssh_key": resolve_ssh_key() or "",
+                                   "ssh_user": ssh_user()},
+                                  ensure_ascii=False).encode("utf-8"))
+        elif path == "/api/check":
+            qs = parse_qs(parsed.query)
+            ip = (qs.get("ip") or [""])[0]
+            label = next((d["label"] for d in load_devices() if d["ip"] == ip), "")
+            try:
+                if not ip:
+                    raise ValueError("缺少 ip 参数")
+                payload = {
+                    "checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "server": check_server(ip, label),
+                }
+            except Exception as e:  # noqa: BLE001
+                payload = {"checked_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "server": {"ip": ip, "label": label, "ok": False,
+                                      "error": str(e), "chips": [], "npu_procs": [],
+                                      "containers_running": [], "containers_exited": [],
+                                      "hostname": "", "uptime": "", "loads": "",
+                                      "npu_version": "", "npu_ms": None, "problem": "",
+                                      "npu_model": "", "npu_soc": "",
+                                      "card_total": 0, "card_idle": 0, "card_busy": 0,
+                                      "docker_error": "", "duration_ms": 0}}
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        elif path == "/" or path.startswith("/index"):
+            self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
+        else:
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/api/devices":
+            self._send(404, "application/json; charset=utf-8", b'{"ok":false}')
+            return
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except Exception:  # noqa: BLE001
+            body = {}
+        action = str(body.get("action", "")).strip()
+        devs = load_devices()
+        result = {"ok": True, "message": "", "bat": "", "devices": devs}
+
+        if action == "add":
+            ip = str(body.get("ip", "")).strip()
+            label = str(body.get("label", "")).strip()
+            if not IP_RE.match(ip):
+                result = {"ok": False, "message": "IP / 主机名不合法"}
+            elif any(d["ip"] == ip for d in devs):
+                result = {"ok": False, "message": "该设备已存在"}
+            else:
+                devs.append({"ip": ip, "label": label, "enabled": True})
+                save_devices(devs)
+                ok, msg, bat = spawn_key_install(ip)
+                result = {"ok": ok, "bat": bat, "devices": devs,
+                          "message": msg if not ok else "已加入清单，并尝试弹出 cmd 窗口安装公钥"}
+        elif action == "remove":
+            ip = str(body.get("ip", "")).strip()
+            devs = [d for d in devs if d["ip"] != ip]
+            save_devices(devs)
+            result = {"ok": True, "message": "已删除", "devices": devs}
+        elif action == "toggle":
+            ip = str(body.get("ip", "")).strip()
+            for d in devs:
+                if d["ip"] == ip:
+                    d["enabled"] = bool(body.get("enabled", True))
+            save_devices(devs)
+            result = {"ok": True, "message": "已更新", "devices": devs}
+        elif action == "reorder":
+            order = [str(x) for x in (body.get("order") or [])]
+            idx = {ip: i for i, ip in enumerate(order)}
+            devs.sort(key=lambda d: idx.get(d["ip"], 10 ** 6))
+            save_devices(devs)
+            result = {"ok": True, "message": "顺序已保存", "devices": devs}
+        elif action == "update":
+            ip = str(body.get("ip", "")).strip()
+            found = False
+            for d in devs:
+                if d["ip"] == ip:
+                    d["label"] = str(body.get("label", "")).strip()
+                    found = True
+            if not found:
+                result = {"ok": False, "message": "设备不存在"}
+            else:
+                save_devices(devs)
+                result = {"ok": True, "message": "备注已保存", "devices": devs}
+        elif action == "rekey":
+            ip = str(body.get("ip", "")).strip()
+            if not any(d["ip"] == ip for d in devs):
+                result = {"ok": False, "message": "设备不存在"}
+            else:
+                ok, msg, bat = spawn_key_install(ip)
+                result = {"ok": ok, "bat": bat, "devices": devs,
+                          "message": msg if not ok
+                          else "已弹出 cmd 窗口，请输入该机登录密码重新认证"}
+        elif action == "settings":
+            cur = load_settings()
+            try:
+                v = int(body.get("auto_refresh", cur["auto_refresh"]))
+            except (TypeError, ValueError):
+                v = cur["auto_refresh"]
+            # 未显式提交的字段沿用当前值（如仅改自动刷新间隔 / 仅改工号）
+            mk = str(body.get("mine_key", cur["mine_key"]) or "").strip()
+            su = str(body.get("ssh_user", cur["ssh_user"]) or "").strip() or DEFAULT_SSH_USER
+            sk = str(body.get("ssh_key", cur["ssh_key"]) or "").strip()
+            if v not in AUTO_CHOICES:
+                result = {"ok": False, "message": "自动刷新间隔不合法"}
+            elif len(mk) > MINE_KEY_MAX:
+                result = {"ok": False, "message": "工号过长（最多 %d 字符）" % MINE_KEY_MAX}
+            elif len(su) > SSH_USER_MAX or any(c.isspace() for c in su):
+                result = {"ok": False, "message": "SSH 用户名不合法"}
+            elif len(sk) > SSH_KEY_MAX:
+                result = {"ok": False, "message": "SSH 私钥路径过长"}
+            elif sk and not os.path.isfile(sk):
+                result = {"ok": False, "message": "SSH 私钥文件不存在：%s" % sk}
+            else:
+                cur.update({"auto_refresh": v, "mine_key": mk,
+                            "ssh_user": su, "ssh_key": sk})
+                save_devices(devs, cur)
+                result = {"ok": True, "message": "设置已保存", "settings": cur,
+                          "devices": devs, "pub": pubkey_path() or ""}
+        else:
+            result = {"ok": False, "message": "未知操作"}
+        self._send(200, "application/json; charset=utf-8",
+                   json.dumps(result, ensure_ascii=False).encode("utf-8"))
+
+    def log_message(self, *a):
+        pass
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print("NPU dashboard on http://127.0.0.1:%d/" % port, flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
