@@ -40,14 +40,9 @@ SSH_KEY_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
 
-# 首次运行时的默认设备
+# 首次运行时的默认设备（仅一个示例，请在页面「设备管理」里改成你自己的机器）
 DEFAULT_DEVICES = [
-    {"ip": "80.5.9.113", "label": "历史 PCP / Vision 服务器", "enabled": True},
-    {"ip": "80.5.9.114", "label": "单机（16×9382）", "enabled": True},
-    {"ip": "80.5.9.126", "label": "单机 W4/W8 验证（k8s-node-27）", "enabled": True},
-    {"ip": "80.5.17.122", "label": "W4A8 启动验证（node-17-122）", "enabled": True},
-    {"ip": "10.246.63.22", "label": "双机 PD · P 端（A3-syn-12）", "enabled": True},
-    {"ip": "10.246.63.23", "label": "双机 PD · D 端（A3-syn-13）", "enabled": True},
+    {"ip": "192.168.1.10", "label": "示例设备（请改成你的 NPU 服务器）", "enabled": True},
 ]
 
 SSH_TIMEOUT = 160

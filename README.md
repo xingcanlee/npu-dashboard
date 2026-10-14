@@ -15,7 +15,7 @@
 在 Windows PowerShell 里执行（复制整段）：
 
 ```powershell
-git clone https://gitcode.com/CHANGE_ME/npu-dashboard.git "$env:USERPROFILE\npu-dashboard"; cd "$env:USERPROFILE\npu-dashboard"; powershell -ExecutionPolicy Bypass -File .\install.ps1
+git clone https://gitcode.com/VROOML/npu-dashboard.git "$env:USERPROFILE\npu-dashboard"; cd "$env:USERPROFILE\npu-dashboard"; powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 安装脚本会：
