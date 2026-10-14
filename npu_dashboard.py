@@ -89,11 +89,11 @@ def load_devices():
 
 # 自动刷新可选间隔（秒）；默认 20s
 AUTO_CHOICES = (0, 15, 20, 30, 60, 300)
-# mine_key：标记「我的」容器/进程；ssh_user / ssh_key 可在页面「设备管理」里覆盖
+# mine_key：我的关键词（可多个，逗号/空格分隔），标记「我的」容器/进程；ssh_user / ssh_key 可在页面「设备管理」里覆盖
 SETTINGS_DEFAULT = {"auto_refresh": 20, "mine_key": "",
                     "ssh_user": DEFAULT_SSH_USER, "ssh_key": ""}
-# 工号（用于标记「我的」容器/进程）最大长度
-MINE_KEY_MAX = 64
+# 我的关键词（用于标记「我的」容器/进程，可填多个，用逗号/空格分隔）最大长度
+MINE_KEY_MAX = 256
 SSH_USER_MAX = 64
 SSH_KEY_MAX = 512
 
@@ -755,7 +755,7 @@ PAGE = r"""<!DOCTYPE html>
   .addrow{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
   input[type=text]{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
                    border-radius:6px;padding:6px 9px;font-size:12px;min-width:0}
-  input.mine-in{width:112px;padding:4px 8px}
+  input.mine-in{width:200px;padding:4px 8px}
   td.ops{white-space:nowrap}
   td.ops button+button{margin-left:6px}
   .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px}
@@ -813,9 +813,9 @@ PAGE = r"""<!DOCTYPE html>
       <option value="300">5min</option>
     </select>
   </div>
-  <div class="stat"><span>我的工号</span>
-    <input id="mine" class="mine-in" type="text" placeholder="如 工号/姓名"
-      title="用于在容器 / NPU 进程上标记「我的」（回车或失焦自动保存）"
+  <div class="stat"><span>我的关键词</span>
+    <input id="mine" class="mine-in" type="text" placeholder="如 工号，多个用逗号分隔"
+      title="容器名 / NPU 进程名里包含任一关键词即标记为「我的」；支持多个关键词，用逗号 / 空格分隔（回车或失焦自动保存）"
       onchange="saveMineKey(this.value)"
       onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}">
   </div>
@@ -884,10 +884,17 @@ function showToast(msg){
   toastTimer = setTimeout(()=>el.classList.remove("show"), 1800);
 }
 
-// 判断是否为自己的（容器名或进程名一般会带工号）
-// 工号可在顶部「我的工号」里修改，持久化在服务端；为空时不标记。
-let MINE_KEY = "";
-function isMine(s){ return MINE_KEY ? String(s==null?"":s).indexOf(MINE_KEY) >= 0 : false; }
+// 判断是否为自己的（容器名或进程名里带我的关键词，支持多个关键词）
+// 关键词可在顶部「我的关键词」里修改，持久化在服务端；为空时不标记。
+let MINE_KEYS = [];
+function parseMineKeys(s){
+  return String(s==null?"":s).split(/[\s,，;；、]+/).map(x=>x.trim()).filter(Boolean);
+}
+function isMine(s){
+  if(!MINE_KEYS.length) return false;
+  const t = String(s==null?"":s);
+  return MINE_KEYS.some(k=>t.indexOf(k) >= 0);
+}
 function mineTag(txt){ return `<span class="badge b-mine">★ ${esc(txt||"我的")}</span>`; }
 
 function serverProblem(s){
@@ -1126,12 +1133,12 @@ function applyAutoSetting(secs){
   if([...sel.options].some(o=>o.value===v)) sel.value = v;
 }
 
-// 应用服务端持久化的设置（自动刷新间隔 + 我的工号 + SSH 用户/私钥）
+// 应用服务端持久化的设置（自动刷新间隔 + 我的关键词 + SSH 用户/私钥）
 function applySettings(st){
   if(!st) return;
   applyAutoSetting(st.auto_refresh);
   if(typeof st.mine_key === "string"){
-    MINE_KEY = st.mine_key;
+    MINE_KEYS = parseMineKeys(st.mine_key);
     const el = document.getElementById("mine");
     if(el) el.value = st.mine_key;
   }
@@ -1289,17 +1296,17 @@ async function updateLabel(ip, label){
   }catch(e){ showToast("保存失败：" + e.message); }
 }
 
-// 修改「我的工号」：持久化到服务端，立即刷新「我的」标记
+// 修改「我的关键词」：持久化到服务端，立即刷新「我的」标记
 async function saveMineKey(v){
   const mk = String(v||"").trim();
-  if(mk.length > 64){ showToast("工号过长（最多 64 字符）"); return; }
+  if(mk.length > 256){ showToast("关键词过长（最多 256 字符）"); return; }
   try{
     const r = await postDevice({action:"settings", mine_key: mk});
     if(!r.ok){ showToast(r.message||"保存失败"); return; }
-    MINE_KEY = mk;
+    MINE_KEYS = parseMineKeys(mk);
     renderAll();       // 主页面「我的进程 / ★我的」标记立即更新
     renderDevices();
-    showToast(mk ? "工号已保存" : "已清空工号（不再标记「我的」）");
+    showToast(MINE_KEYS.length ? ("已保存 " + MINE_KEYS.length + " 个关键词") : "已清空关键词（不再标记「我的」）");
   }catch(e){ showToast("保存失败：" + e.message); }
 }
 
@@ -1534,14 +1541,14 @@ class Handler(BaseHTTPRequestHandler):
                 v = int(body.get("auto_refresh", cur["auto_refresh"]))
             except (TypeError, ValueError):
                 v = cur["auto_refresh"]
-            # 未显式提交的字段沿用当前值（如仅改自动刷新间隔 / 仅改工号）
+            # 未显式提交的字段沿用当前值（如仅改自动刷新间隔 / 仅改关键词）
             mk = str(body.get("mine_key", cur["mine_key"]) or "").strip()
             su = str(body.get("ssh_user", cur["ssh_user"]) or "").strip() or DEFAULT_SSH_USER
             sk = str(body.get("ssh_key", cur["ssh_key"]) or "").strip()
             if v not in AUTO_CHOICES:
                 result = {"ok": False, "message": "自动刷新间隔不合法"}
             elif len(mk) > MINE_KEY_MAX:
-                result = {"ok": False, "message": "工号过长（最多 %d 字符）" % MINE_KEY_MAX}
+                result = {"ok": False, "message": "关键词过长（最多 %d 字符）" % MINE_KEY_MAX}
             elif len(su) > SSH_USER_MAX or any(c.isspace() for c in su):
                 result = {"ok": False, "message": "SSH 用户名不合法"}
             elif len(sk) > SSH_KEY_MAX:
