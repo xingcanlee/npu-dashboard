@@ -634,6 +634,82 @@ def check_server(ip, label):
 
 
 # ----------------------------------------------------------------------------
+# 设备互通检查（只读）：各设备互相 ping（管理网层）+ 汇总本机 NPU 互联口链路状态
+#   仅执行 ping -c 2 与 hccn_tool -i N -link -g（都是查询/探测，不做任何变更）
+# ----------------------------------------------------------------------------
+# ping -q 汇总行：N packets transmitted, M received, P% packet loss
+PING_RE = re.compile(r"(\d+)\s+packets transmitted,\s*(\d+)\s+received,\s*([\d.]+)%\s*packet loss")
+# rtt min/avg/max/mdev = a/b/c/d
+RTT_RE = re.compile(r"rtt [^=]*=\s*[\d.]+/([\d.]+)/")
+# 单台机器互通检查的整体超时（含对多台对端的逐个 ping）
+MESH_TIMEOUT = 90
+
+
+def mesh_cmd(peers):
+    """构造一条只读远程命令：对各 peer 依次 ping，并汇总本机 NPU 互联口链路状态。"""
+    parts = ["echo @@M"]
+    for p in peers:
+        parts.append("echo 'PING<<%s>>'" % p)
+        # -c 2：2 个包；-W 2：每个包最多等 2s；-q：只输出汇总
+        parts.append("ping -c 2 -W 2 -q %s 2>&1 | tail -n 3" % p)
+    parts.append("echo @@K")
+    parts.append("for i in 0 1 2 3 4 5 6 7; do echo \"LINK<<$i>>\"; "
+                 "hccn_tool -i $i -link -g 2>&1 | head -n 3; done")
+    parts.append("echo @@E")
+    return "; ".join(parts)
+
+
+def parse_mesh(text):
+    """解析 mesh_cmd 输出 -> (targets, npu)。"""
+    ping_part, link_part = (text.split("@@K", 1) + [""])[:2]
+    if "@@E" in link_part:
+        link_part = link_part.split("@@E", 1)[0]
+
+    targets = []
+    for m in re.finditer(r"^PING<<(.+?)>>\s*$([\s\S]*?)(?=^PING<<|^@@K|\Z)",
+                         ping_part, re.M):
+        ip = m.group(1).strip()
+        blob = m.group(2).strip()
+        rec = {"ip": ip, "sent": None, "recv": None, "loss": None,
+               "rtt": "", "ok": False, "note": "", "raw": blob[:200]}
+        pm = PING_RE.search(blob)
+        if pm:
+            rec["sent"] = int(pm.group(1))
+            rec["recv"] = int(pm.group(2))
+            rec["loss"] = float(pm.group(3))
+            rec["ok"] = rec["recv"] > 0
+            rm = RTT_RE.search(blob)
+            if rm:
+                rec["rtt"] = rm.group(1)
+        elif "not found" in blob:
+            rec["note"] = "no-ping"
+        targets.append(rec)
+
+    npu = {"available": False, "up": 0, "total": 0}
+    npu["total"] = len(re.findall(r"^LINK<<\d+>>", link_part, re.M))
+    npu["up"] = len(re.findall(r"link status:\s*UP", link_part, re.I))
+    npu["available"] = "link status:" in link_part
+    return targets, npu
+
+
+def check_mesh(ip, peers):
+    """从 ip 这台机器去 ping 其它设备（只读），返回该机的一行结果。"""
+    t0 = time.time()
+    out = {"ip": ip, "ok": False, "error": "", "targets": [],
+           "npu": {"available": False, "up": 0, "total": 0}, "duration_ms": 0}
+    peers = [p for p in peers if p != ip and IP_RE.match(p or "")]
+    ok, stdout, stderr = ssh_run(ip, mesh_cmd(peers), timeout=MESH_TIMEOUT)
+    if not ok or "@@M" not in stdout:
+        out["error"] = friendly_ssh_error(stderr)
+        out["duration_ms"] = int((time.time() - t0) * 1000)
+        return out
+    out["targets"], out["npu"] = parse_mesh(stdout)
+    out["ok"] = True
+    out["duration_ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
+# ----------------------------------------------------------------------------
 # 内嵌前端
 # ----------------------------------------------------------------------------
 PAGE = r"""<!DOCTYPE html>
@@ -760,6 +836,28 @@ PAGE = r"""<!DOCTYPE html>
   .sw{display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px}
   .sw input{accent-color:var(--ok);width:15px;height:15px;cursor:pointer}
   tr.dim-row{opacity:.45}
+  /* 设备互通检查：N×N 可达性矩阵 */
+  .mesh-wrap{overflow-x:auto;padding-bottom:4px}
+  table.mesh{border-collapse:separate;border-spacing:3px;font-size:12px;width:auto}
+  table.mesh th,table.mesh td{padding:5px 8px;border-radius:5px;text-align:center;
+                              white-space:nowrap;border:1px solid transparent;vertical-align:middle}
+  table.mesh th{background:var(--panel2);border-color:var(--line);color:var(--dim);
+                font-weight:600;text-align:center}
+  table.mesh th.mesh-rowh{text-align:left;min-width:150px}
+  table.mesh th.mesh-npuh{background:var(--panel2);border-color:var(--line)}
+  .mesh-ok{background:rgba(63,185,80,.18);color:var(--ok);border-color:rgba(63,185,80,.45)!important;
+           font-weight:700}
+  .mesh-warn{background:rgba(210,153,34,.18);color:var(--warn);border-color:rgba(210,153,34,.45)!important}
+  .mesh-bad{background:rgba(248,81,73,.16);color:var(--crit);border-color:rgba(248,81,73,.45)!important}
+  .mesh-na{background:var(--panel2);color:var(--dim);border-color:var(--line)!important}
+  .mesh-pend{background:var(--panel2);color:var(--dim);border-style:dashed!important;
+             border-color:var(--line)!important}
+  .mesh-diag{background:transparent;color:#30363d}
+  .mesh-npu{background:var(--panel2);border-color:var(--line)!important;font-size:11px;color:var(--dim)}
+  .mesh-legend{font-size:11px;color:var(--dim);line-height:1.9;margin-top:10px}
+  .mesh-legend b{color:var(--fg)}
+  .mesh-sum{margin-bottom:10px;font-size:12px}
+  .mesh-sum b.ok{color:var(--ok)} .mesh-sum b.bad{color:var(--crit)}
   /* 卡占用 → 容器归属：大括号分组 */
   .grp{display:flex;align-items:center;gap:8px;margin-bottom:8px;padding:8px 10px;
        background:#0f141c;border:1px solid var(--line);border-radius:8px}
@@ -814,6 +912,7 @@ PAGE = r"""<!DOCTYPE html>
   </div>
   <button id="btn" onclick="check()">刷新 / 重新检查</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
+  <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
 </header>
 <div class="wrap" id="wrap">
   <div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>
@@ -869,6 +968,28 @@ PAGE = r"""<!DOCTYPE html>
       「修改密码」＝重新弹出 cmd 窗口输入该机登录密码，用于重新认证并重装公钥（同样不保存密码）。<br>
       公钥：<span class="mono" id="dev-pub">-</span><br>
       清单文件：<span class="mono" id="dev-file">-</span>
+    </div>
+  </div>
+</div>
+
+<div class="overlay" id="mesh-overlay">
+  <div class="modal" style="max-width:1100px">
+    <div class="mhead">
+      <h2>设备互通检查</h2>
+      <span class="spacer"></span>
+      <button id="mesh-runbtn" class="mini ghost" onclick="runMesh()">重新检查</button>
+      <button class="mini ghost" onclick="closeMesh()">关闭</button>
+    </div>
+    <div class="mbody">
+      <div class="muted" style="margin-bottom:10px;font-size:12px">
+        从每台设备只读地去 ping 其它设备的 IP（管理网层，各 2 个包），并汇总该机 NPU 互联口（RoCE）链路状态。
+        行 = 发起方，列 = 目标方。<span id="mesh-time"></span>
+      </div>
+      <div id="mesh-body"><div class="loading">正在检查…</div></div>
+    </div>
+    <div class="mfoot">
+      只读探测：仅执行 <span class="mono">ping -c 2 -W 2</span> 与 <span class="mono">hccn_tool -i N -link -g</span>，不做任何变更。<br>
+      ping 反映设备间的<b>网络可达性</b>（需目标允许 ICMP）；NPU 互联口 UP/DOWN 反映 NPU 间通信<b>链路</b>是否就绪。
     </div>
   </div>
 </div>
@@ -1347,6 +1468,115 @@ async function rekeyDevice(ip){
   }catch(e){ msg.textContent = "操作失败：" + e; }
 }
 
+// ---------------- 设备互通检查 ----------------
+let MESH = {};   // ip -> row（该机互相 ping 的结果 + 本机 NPU 互联口状态）
+
+function openMesh(){
+  document.getElementById("mesh-overlay").classList.add("show");
+  runMesh();
+}
+function closeMesh(){ document.getElementById("mesh-overlay").classList.remove("show"); }
+
+function meshCell(srcIp, dstIp){
+  if(srcIp===dstIp) return `<td class="mesh-diag" title="本机">·</td>`;
+  const row = MESH[srcIp];
+  if(!row) return `<td class="mesh-pend" title="检查中">…</td>`;
+  if(!row.ok) return `<td class="mesh-bad" title="${esc(row.error||"该机不可达")}">✗</td>`;
+  const t = (row.targets||[]).find(x=>x.ip===dstIp);
+  if(!t) return `<td class="mesh-na" title="未检测">–</td>`;
+  if(t.note === "no-ping") return `<td class="mesh-na" title="该机没有 ping 命令，无法探测">?</td>`;
+  if(t.recv == null) return `<td class="mesh-bad" title="${esc(t.raw||"无法解析 ping 结果")}">✗</td>`;
+  if(t.loss === 0) return `<td class="mesh-ok" title="0% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">✓</td>`;
+  if(t.recv > 0) return `<td class="mesh-warn" title="${t.loss}% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">${t.loss}%</td>`;
+  return `<td class="mesh-bad" title="100% 丢包（${esc(t.raw||"无响应")}）">✗</td>`;
+}
+
+function meshNpu(row){
+  if(!row) return `<td class="mesh-npu">…</td>`;
+  if(!row.ok) return `<td class="mesh-npu" style="color:var(--crit)">✗ 不可达</td>`;
+  const n = row.npu || {};
+  if(!n.available) return `<td class="mesh-npu" title="该机没有 hccn_tool">无 hccn_tool</td>`;
+  const col = n.up===n.total ? "var(--ok)" : (n.up>0 ? "var(--warn)" : "var(--crit)");
+  return `<td class="mesh-npu">互联口 <b style="color:${col}">${n.up}/${n.total}</b> UP</td>`;
+}
+
+function renderMesh(){
+  const el = document.getElementById("mesh-body");
+  if(!el) return;
+  const ips = META.map(m=>m.ip);
+  if(!ips.length){ el.innerHTML = `<div class="muted">尚未配置设备</div>`; return; }
+  const labelOf = ip => (META.find(m=>m.ip===ip)||{}).label || "";
+  const idxOf = ip => ips.indexOf(ip)+1;
+
+  // 汇总：可达 / 不可达方向数
+  let total=0, okc=0, badc=0, done=0;
+  ips.forEach(s=>{
+    if(MESH[s]) done++;
+    ips.forEach(t=>{
+      if(s===t) return;
+      total++;
+      const row = MESH[s];
+      if(!row) return;
+      if(!row.ok){ badc++; return; }
+      const x = (row.targets||[]).find(o=>o.ip===t);
+      if(x && x.recv>0) okc++; else badc++;
+    });
+  });
+  const pending = ips.length - done;
+  const sum = `<div class="mesh-sum">共 <b>${ips.length}</b> 台设备 / ${total} 个方向：
+      可达 <b class="ok">${okc}</b>，不可达或未知 <b class="bad">${badc}</b>
+      ${pending?`，<span class="muted">${pending} 台仍检查中…</span>`:""}</div>`;
+
+  const head = ips.map(ip=>`<th title="${esc(ip+' '+labelOf(ip))}">${idxOf(ip)}</th>`).join("");
+  const rows = ips.map(s=>{
+    const cells = ips.map(t=>meshCell(s,t)).join("");
+    return `<tr>
+      <th class="mesh-rowh" title="${esc(s+' '+labelOf(s))}">
+        ${idxOf(s)}. <span class="mono">${esc(s)}</span>
+        ${labelOf(s)?`<div class="muted" style="font-size:11px">${esc(labelOf(s))}</div>`:""}
+      </th>
+      ${cells}
+      ${meshNpu(MESH[s])}
+    </tr>`;
+  }).join("");
+
+  const legend = `<div class="mesh-legend">
+      ${ips.map((ip,i)=>`<b>${i+1}</b> = <span class="mono">${esc(ip)}</span>${labelOf(ip)?"（"+esc(labelOf(ip))+"）":""}`).join("　")}<br>
+      ✓ 可达（0% 丢包）　<b style="color:var(--warn)">n%</b> 丢包　✗ 不可达　? 无 ping　– 未检测　· 本机
+    </div>`;
+
+  el.innerHTML = `${sum}<div class="mesh-wrap"><table class="mesh">
+      <thead><tr><th class="mesh-rowh">发起方 ↓ ／ 目标方 →</th>${head}<th class="mesh-npuh">NPU 互联</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>${legend}`;
+}
+
+async function runMesh(){
+  const ips = META.map(m=>m.ip);
+  const btn = document.getElementById("mesh-runbtn");
+  if(!ips.length){ document.getElementById("mesh-body").innerHTML = `<div class="muted">尚未配置设备</div>`; return; }
+  MESH = {};
+  if(btn){ btn.disabled=true; btn.textContent="检查中…"; }
+  document.getElementById("mesh-body").innerHTML = `<div class="loading">正在从各设备互相 ping…（逐台返回，最快的先显示）</div>`;
+  document.getElementById("mesh-time").textContent = "";
+  try{
+    await Promise.all(ips.map(async ip=>{
+      try{
+        const r = await fetch("/api/mesh?ip="+encodeURIComponent(ip),{cache:"no-store"});
+        const d = await r.json();
+        MESH[ip] = d.row;
+        if(d.checked_at) document.getElementById("mesh-time").textContent = "（检查于 "+d.checked_at+"）";
+      }catch(e){
+        MESH[ip] = {ip, ok:false, error:String(e), targets:[], npu:{available:false,up:0,total:0}};
+      }
+      renderMesh();
+    }));
+  }catch(e){
+    document.getElementById("mesh-body").innerHTML = `<div class="err">请求失败：${esc(e)}</div>`;
+  }finally{
+    if(btn){ btn.disabled=false; btn.textContent="重新检查"; }
+  }
+}
+
 // ---------------- 看板拖动排序（下方卡片联动同一顺序） ----------------
 let dragIp = null;
 function clearDragMarks(){
@@ -1401,7 +1631,11 @@ document.addEventListener("drop", async e=>{
   // 弹窗：点击遮罩或按 Esc 关闭
   const ov = document.getElementById("dev-overlay");
   ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
-  document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeDevices(); });
+  const mov = document.getElementById("mesh-overlay");
+  if(mov) mov.addEventListener("click", e=>{ if(e.target===mov) closeMesh(); });
+  document.addEventListener("keydown", e=>{
+    if(e.key==="Escape"){ closeDevices(); closeMesh(); }
+  });
   try{
     const d = await (await fetch("/api/devices",{cache:"no-store"})).json();
     if(d && d.settings) applySettings(d.settings);
@@ -1465,6 +1699,23 @@ class Handler(BaseHTTPRequestHandler):
                                       "npu_model": "", "npu_soc": "",
                                       "card_total": 0, "card_idle": 0, "card_busy": 0,
                                       "docker_error": "", "duration_ms": 0}}
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        elif path == "/api/mesh":
+            qs = parse_qs(parsed.query)
+            ip = (qs.get("ip") or [""])[0]
+            label = next((d["label"] for d in load_devices() if d["ip"] == ip), "")
+            peers = [d["ip"] for d in enabled_devices()]
+            try:
+                if not ip:
+                    raise ValueError("缺少 ip 参数")
+                row = check_mesh(ip, peers)
+            except Exception as e:  # noqa: BLE001
+                row = {"ip": ip, "ok": False, "error": str(e), "targets": [],
+                       "npu": {"available": False, "up": 0, "total": 0},
+                       "duration_ms": 0}
+            row["label"] = label
+            payload = {"checked_at": time.strftime("%Y-%m-%d %H:%M:%S"), "row": row}
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         elif path == "/" or path.startswith("/index"):
