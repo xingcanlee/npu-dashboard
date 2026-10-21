@@ -775,6 +775,7 @@ PAGE = r"""<!DOCTYPE html>
   .dot.warn{background:var(--warn)}
   .ip{font-weight:700;font-size:14px}
   .lbl{color:var(--dim)}
+  .host{color:var(--dim);font-size:11px;opacity:.9}
   .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
        color:var(--dim)}
   .cbody{padding:12px 14px}
@@ -857,7 +858,7 @@ PAGE = r"""<!DOCTYPE html>
   .dbar{height:6px;background:#232a36;border-radius:4px;overflow:hidden;min-width:90px}
   .dbar > i{display:block;height:100%;background:var(--acc)}
   /* 右侧设备目录：点击快速滚动到对应机器的详情卡片 */
-  #toc{position:fixed;right:10px;top:110px;bottom:60px;width:172px;z-index:40;
+  #toc{position:fixed;right:10px;top:110px;bottom:60px;width:184px;z-index:40;
        background:var(--panel);border:1px solid var(--line);border-radius:10px;
        display:flex;flex-direction:column;overflow:hidden}
   #toc .toc-title{font-size:11px;color:var(--dim);padding:7px 9px 5px;
@@ -869,9 +870,9 @@ PAGE = r"""<!DOCTYPE html>
   .toc-item.active{background:rgba(88,166,255,.16)}
   .toc-item .dot{flex:none}
   .toc-item .mono{flex:none}
+  .toc-item .mono{flex:none}
   .toc-item .ti-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;
                       text-overflow:ellipsis;color:var(--dim)}
-  .toc-item.active .ti-label{color:var(--fg)}
   #wrap .card{scroll-margin-top:112px}
   @media(max-width:1360px){#toc{display:none}}
   button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
@@ -1112,7 +1113,7 @@ function renderBoard(){
     let diskLine = "";
     if(s.ok && s.disks && s.disks.length){
       const worst = s.disks.reduce((a,b)=> b.pct>a.pct ? b : a);
-      const dc = worst.pct>=90 ? " crit" : (worst.pct>=80 ? " warn" : "");
+      const dc = worst.pct>=95 ? " crit" : (worst.pct>=85 ? " warn" : "");
       const tip = s.disks.map(d=>`${d.mount}  ${d.pct}%  (${d.used}/${d.size})`).join("\n");
       diskLine = `<div class="t-disk${dc}" title="磁盘使用率：\n${esc(tip)}">💾 ${esc(worst.mount)} ${worst.pct}%</div>`;
     }
@@ -1224,8 +1225,8 @@ function contRows(list){
 function diskRows(disks){
   if(!disks || !disks.length) return `<div class="muted" style="padding:2px 0 8px">无数据</div>`;
   return disks.slice().sort((a,b)=>b.pct-a.pct).map(d=>{
-    const color = d.pct>=90 ? "#f85149" : (d.pct>=80 ? "#d29922" : "var(--acc)");
-    const emph = d.pct>=80 ? `style="color:${color};font-weight:600"` : "";
+    const color = d.pct>=95 ? "#f85149" : (d.pct>=85 ? "#d29922" : "var(--acc)");
+    const emph = d.pct>=95 ? `style="color:${color};font-weight:600"` : "";
     return `<tr>
       <td class="mono">${esc(d.mount)}</td>
       <td class="muted mono" title="${esc(d.fs)}">${esc(d.used)}</td>
@@ -1269,20 +1270,24 @@ function renderServer(s){
       </tr></thead><tbody>${diskRows(s.disks)}</tbody></table>`:diskRows(s.disks)}
     </div>`;
   }
+  // 标题行精简：备注为主、IP 次要；型号 / uptime / load / npu-smi 版本收进悬停提示
+  const lbl = s.label && s.label !== s.ip ? s.label : "";
+  const tip = [
+    s.npu_model?`NPU ${s.npu_model}${s.npu_soc?"："+s.npu_soc:""}`:"",
+    s.npu_version?`npu-smi ${s.npu_version}`:"",
+    s.uptime||"",
+    s.loads?`load ${s.loads}`:"",
+    (s.npu_ms!=null)?`本次检查 ${(s.npu_ms/1000).toFixed(1)}s`:""
+  ].filter(Boolean).join(" · ");
   return `<div class="card" id="srv-${esc(s.ip)}">
-    <div class="chead">
+    <div class="chead"${tip?` title="${esc(tip)}"`:""}>
       ${dot}
       <span class="ip mono">${esc(s.ip)}</span>
-      <span class="lbl">${esc(s.label)}</span>
-      ${s.hostname?`<span class="tag mono">${esc(s.hostname)}</span>`:""}
-      ${s.npu_model?`<span class="tag mono" title="NPU 芯片型号${s.npu_soc?'：'+esc(s.npu_soc):''}">${esc(s.npu_model)}</span>`:""}
-      ${s.uptime?`<span class="tag">${esc(s.uptime)}</span>`:""}
-      ${s.loads?`<span class="tag mono">load ${esc(s.loads)}</span>`:""}
-      ${s.npu_version?`<span class="tag mono">npu-smi ${esc(s.npu_version)}</span>`:""}
-      ${(s.npu_ms!=null)?`<span class="tag mono" ${s.npu_ms>20000?'style="color:#f85149;border-color:#f85149"':''}>耗时 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
+      ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
+      ${s.hostname?`<span class="host mono">${esc(s.hostname)}</span>`:""}
+      ${(s.npu_ms!=null && s.npu_ms>20000)?`<span class="tag mono" style="color:#f85149;border-color:#f85149">npu-smi 响应 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
       ${s.problem?`<span class="tag" style="color:#f85149;border-color:#f85149">⚠ ${esc(s.problem)}</span>`:""}
       <span class="spacer"></span>
-      ${s.ok?`<span class="tag">${s.duration_ms} ms</span>`:""}
     </div>
     ${body}
   </div>`;
@@ -1317,10 +1322,11 @@ function summary(){
 }
 
 function skeletonCard(m){
+  const lbl = m.label && m.label !== m.ip ? m.label : "";
   return `<div class="card" id="srv-${esc(m.ip)}">
     <div class="chead"><span class="dot" style="background:#58a6ff"></span>
       <span class="ip mono">${esc(m.ip)}</span>
-      <span class="lbl">${esc(m.label)}</span>
+      ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
       <span class="spacer"></span><span class="tag">检查中…</span></div>
     <div class="cbody"><div class="loading">正在检查…</div></div></div>`;
 }
@@ -1346,8 +1352,8 @@ function renderTOC(){
     const lbl = (m.label && m.label !== m.ip) ? m.label : "";
     return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(m.label || m.ip)}">
       <span class="dot" style="background:${c}"></span>
-      <span class="mono">${esc(m.ip)}</span>
-      ${lbl?`<span class="ti-label">${esc(lbl)}</span>`:""}
+      ${lbl?`<span class="mono">${esc(m.ip)}</span><span class="ti-label">${esc(lbl)}</span>`
+           :`<span class="ti-label mono">${esc(m.ip)}</span>`}
     </div>`;
   }).join("");
 }
