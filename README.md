@@ -1,6 +1,6 @@
 # NPU 巡检面板（只读）
 
-昇腾（Ascend）A3 平台多机 NPU 巡检的本地只读面板。单文件 Python，无需安装任何第三方依赖（仅用标准库 + 系统自带 `ssh`）。
+昇腾（Ascend）A3 平台多机 NPU 巡检的本地只读面板。单文件 Python，核心功能仅用标准库 + 系统自带 `ssh`；可选安装 `pystray` + `pillow` 启用系统托盘（无窗口后台运行）。
 
 每次浏览器刷新即触发一轮针对全部服务器的**只读**检查：
 
@@ -25,7 +25,7 @@
 | Python 3 | 从 python.org 装，勾选 “Add python.exe to PATH” |
 | OpenSSH 客户端 | Windows 可选功能：设置 → 应用 → 可选功能 → 添加功能 → OpenSSH 客户端 |
 
-> 不需要 pip，也不需要安装任何第三方库（全部用 Python 标准库 + 系统自带 `ssh`）。
+> 核心功能不需要 pip（全部用 Python 标准库 + 系统自带 `ssh`）。可选：`pip install pystray pillow` 启用系统托盘与无窗口后台模式。
 
 ## 一句话安装
 
@@ -52,6 +52,16 @@ git clone https://gitcode.com/VROOML/npu-dashboard.git "$env:USERPROFILE\npu-das
 3. 浏览器打开 http://127.0.0.1:8765/
 ```
 
+## 系统托盘 / 开机自启
+
+装有 `pystray` 和 `pillow`（`pip install pystray pillow`）时，`启动面板.bat` 会在**无窗口后台**启动服务，任务栏右下角出现托盘图标（新图标可能收在隐藏图标 `^` 里，可拖出常驻）：
+
+- **打开面板**：双击托盘图标或点菜单项，用浏览器打开面板
+- **开机自启**：勾选项，点击即在开/关之间切换（在当前用户的「启动」文件夹放/删快捷方式，无需管理员权限）
+- **退出**：停止服务并移除图标
+
+未安装这两个库时自动退回传统控制台窗口模式（关窗口即停服务）。无窗口模式日志位于 `%LOCALAPPDATA%\npu-dashboard\log.txt`。
+
 ## 首次使用
 
 1. 打开页面右上角 **设备管理**
@@ -72,7 +82,7 @@ git clone https://gitcode.com/VROOML/npu-dashboard.git "$env:USERPROFILE\npu-das
 
 - 服务只监听 `127.0.0.1`，不对外暴露
 - 私钥 / 用户名自动探测，可在页面覆盖，不依赖 `~/.ssh/config` 里的别名
-- 关闭启动器窗口即停止服务
+- 托盘模式：托盘菜单「退出」即停止服务；控制台模式：关闭窗口即停止
 
 ## 目录结构
 

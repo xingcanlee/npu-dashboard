@@ -1,11 +1,12 @@
 @echo off
 setlocal enableextensions
-title NPU Dashboard (127.0.0.1:8765)
-
 rem ============================================================
-rem  NPU 巡检面板（只读）启动器 —— 可整目录拷贝给同事使用
-rem  依赖：Python 3（命令 py / python 任一可用）+ 系统自带 ssh
-rem  本文件自动定位同目录下的 npu_dashboard.py，无需改路径
+rem  NPU dashboard launcher (windowless).
+rem  Starts the server WITHOUT a console window (tray icon mode)
+rem  and opens the browser once the server answers.
+rem  If it is already running, this just opens the page.
+rem  Requires: Python 3 (py launcher or on PATH), pystray + pillow
+rem  for the tray icon: pip install pystray pillow
 rem ============================================================
 
 set "PORT=8765"
@@ -14,19 +15,7 @@ set "SCRIPT=%DIR%npu_dashboard.py"
 set "URL=http://127.0.0.1:%PORT%/"
 
 if not exist "%SCRIPT%" (
-    echo [ERROR] 未找到 %SCRIPT%
-    echo         请把本 bat 与 npu_dashboard.py 放在同一目录下。
-    pause
-    exit /b 1
-)
-
-rem --- locate python (prefer the py launcher) ---
-set "PY="
-where py >nul 2>&1 && set "PY=py -3"
-if not defined PY ( where python >nul 2>&1 && set "PY=python" )
-if not defined PY ( where python3 >nul 2>&1 && set "PY=python3" )
-if not defined PY (
-    echo [ERROR] 未找到 Python，请先安装 Python 3 并勾选 "Add Python to PATH"。
+    echo [ERROR] npu_dashboard.py not found next to this bat.
     pause
     exit /b 1
 )
@@ -34,22 +23,28 @@ if not defined PY (
 rem --- already running? just open the page ---
 netstat -ano | findstr ":%PORT%" | findstr "LISTENING" >nul 2>&1
 if not errorlevel 1 (
-    echo Service already running. Opening %URL% ...
-    rundll32 url.dll,FileProtocolHandler %URL%
-    timeout /t 2 >nul
-    exit /b
+    start "" %URL%
+    exit /b 0
 )
 
-echo Starting NPU dashboard on %URL% ...
-echo Close this window to STOP the service.
-echo.
+rem --- locate python: prefer the py launcher, then python on PATH ---
+set "PYEXE="
+for /f "delims=" %%P in ('py -3 -c "import sys;print(sys.executable)" 2^>nul') do if not defined PYEXE set "PYEXE=%%P"
+if not defined PYEXE (
+    for /f "delims=" %%P in ('python -c "import sys;print(sys.executable)" 2^>nul') do if not defined PYEXE set "PYEXE=%%P"
+)
+if not defined PYEXE (
+    echo [ERROR] Python 3 not found. Install Python 3 and enable "Add to PATH".
+    pause
+    exit /b 1
+)
 
-rem --- open browser ~2s later, once the server is up ---
-start "" cmd /c "ping -n 3 127.0.0.1 >nul & rundll32 url.dll,FileProtocolHandler %URL%"
+rem --- prefer windowless pythonw (tray mode, no black console window) ---
+for %%E in ("%PYEXE%") do set "PYDIR=%%~dpE"
+set "LAUNCH=%PYEXE%"
+if exist "%PYDIR%pythonw.exe" set "LAUNCH=%PYDIR%pythonw.exe"
 
-cd /d "%DIR%"
-%PY% "%SCRIPT%" %PORT%
-
-echo.
-echo Service stopped.
-pause
+rem --- start hidden; a hidden helper opens the browser once the server answers ---
+start "" "%LAUNCH%" "%SCRIPT%" %PORT%
+start "" powershell -NoProfile -WindowStyle Hidden -Command "for($i=0;$i -lt 30;$i++){try{Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 '%URL%'|Out-Null;break}catch{Start-Sleep -Milliseconds 500}};Start-Process '%URL%'"
+exit /b 0

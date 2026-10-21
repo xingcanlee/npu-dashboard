@@ -18,8 +18,20 @@ import subprocess
 import sys
 import tempfile
 import time
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+
+# pythonw（无窗口）模式下 stdout/stderr 是 None：把日志接到本地文件，避免 print 崩溃
+if sys.stdout is None or sys.stderr is None:
+    try:
+        _log_dir = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                                "npu-dashboard")
+        os.makedirs(_log_dir, exist_ok=True)
+        _logf = open(os.path.join(_log_dir, "log.txt"), "a", encoding="utf-8", buffering=1)
+        sys.stdout = sys.stderr = _logf
+    except Exception:  # noqa: BLE001
+        pass
 
 # ----------------------------------------------------------------------------
 # SSH 连接参数（全部自动探测 / 可在「设备管理」里覆盖，便于打包分发）
@@ -1982,10 +1994,101 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+# ---------------- 系统托盘（可选）：pip install pystray pillow ----------------
+def _startup_lnk_path():
+    return os.path.join(os.environ.get("APPDATA", ""),
+                        "Microsoft", "Windows", "Start Menu", "Programs",
+                        "Startup", "NPU Dashboard.lnk")
+
+
+def autostart_enabled():
+    return os.path.exists(_startup_lnk_path())
+
+
+def set_autostart(enable):
+    """开机自启 = 在当前用户的「启动」文件夹放/删一个快捷方式（无需管理员）。"""
+    lnk = _startup_lnk_path()
+    if enable:
+        script = os.path.abspath(sys.argv[0])
+        exe = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        if not os.path.exists(exe):
+            exe = sys.executable
+        ps = ("$ws = New-Object -ComObject WScript.Shell; "
+              "$s = $ws.CreateShortcut('{lnk}'); "
+              "$s.TargetPath = '{exe}'; "
+              "$s.Arguments = '\"{script}\"'; "
+              "$s.WorkingDirectory = '{wd}'; "
+              "$s.Description = 'NPU inspection dashboard (read-only)'; "
+              "$s.Save()").format(lnk=lnk, exe=exe, script=script,
+                                  wd=os.path.dirname(script))
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                       check=True, capture_output=True)
+    elif os.path.exists(lnk):
+        os.remove(lnk)
+
+
+def _tray_image():
+    """用 Pillow 现画一个 64x64 图标：深底圆角方块 + 四个彩色小方块，无需图标文件。"""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((2, 2, 62, 62), radius=14, fill=(13, 17, 23, 255),
+                        outline=(88, 166, 255, 255), width=3)
+    for x, y, c in ((12, 12, (63, 185, 80, 255)), (36, 12, (88, 166, 255, 255)),
+                    (12, 36, (210, 153, 34, 255)), (36, 36, (163, 113, 247, 255))):
+        d.rounded_rectangle((x, y, x + 16, y + 16), radius=5, fill=c)
+    return img
+
+
+def run_with_tray(port, srv):
+    try:
+        import pystray
+    except ImportError:
+        return False
+    import threading
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def open_panel(icon=None, item=None):
+        webbrowser.open("http://127.0.0.1:%d/" % port)
+
+    def toggle_autostart(icon, item):
+        try:
+            set_autostart(not autostart_enabled())
+            icon.notify("开机自启：" + ("已开启" if autostart_enabled() else "已关闭"))
+        except Exception as e:  # noqa: BLE001
+            icon.notify("设置失败：%s" % e)
+
+    def quit_app(icon, item):
+        icon.stop()
+        os._exit(0)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("打开面板", open_panel, default=True),
+        pystray.MenuItem("开机自启", toggle_autostart,
+                         checked=lambda item: autostart_enabled()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("退出", quit_app),
+    )
+    icon = pystray.Icon("npu-dashboard", _tray_image(),
+                        "NPU 巡检面板（只读） 127.0.0.1:%d" % port, menu)
+    icon.run()
+    return True
+
+
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print("NPU dashboard on http://127.0.0.1:%d/" % port, flush=True)
+    url = "http://127.0.0.1:%d/" % port
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        print("port %d busy: another instance is probably running -> %s" % (port, url))
+        if sys.stdout is None:   # pythonw 无窗口：直接把面板打开
+            webbrowser.open(url)
+        return
+    print("NPU dashboard on %s" % url, flush=True)
+    if run_with_tray(port, srv):
+        return
+    print("hint: pip install pystray pillow  ->  tray icon + windowless mode")
     srv.serve_forever()
 
 
