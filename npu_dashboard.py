@@ -268,6 +268,7 @@ PHASE1_CMD = (
     "echo @@N; _t0=$(date +%s%N); npu-smi info 2>&1; _t1=$(date +%s%N); "
     "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
     "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
+    "echo @@F; df -hP 2>&1; "
     "echo @@E"
 )
 
@@ -277,6 +278,8 @@ NPU_SLOW_MS = 20000
 BUS_RE = re.compile(r"^\d{4}:[0-9A-Fa-f]{2}:\d{2}\.\d$")
 HBM_RE = re.compile(r"^(\S+)\s+(\d+)\s*/\s*(\d+)\s+(\d+)\s*/\s*(\d+)$")
 CGROUP_CID_RE = re.compile(r"([0-9a-f]{64})")
+# df -hP 里 NFS 等网络盘源形如 host:/path，本地盘源以 /dev/ 开头
+DF_NFS_RE = re.compile(r"^[^/\s]+:/")
 
 
 def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
@@ -327,11 +330,11 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
 
 def split_sections(text):
     """按 @@X 标记切分 Phase1 输出。"""
-    sec = {"H": "", "L": "", "S": "", "N": "", "T": "", "D": ""}
+    sec = {"H": "", "L": "", "S": "", "N": "", "T": "", "D": "", "F": ""}
     cur = None
     buf = []
     for line in text.splitlines():
-        m = re.match(r"^@@([HLSNTDE])\s*$", line.strip())
+        m = re.match(r"^@@([HLSNTFDE])\s*$", line.strip())
         if m:
             if cur is not None:
                 sec[cur] = "\n".join(buf).strip("\n")
@@ -508,6 +511,37 @@ def parse_docker(text):
     return running, exited
 
 
+def parse_disks(text):
+    """解析 df -hP，返回本地块设备与网络盘（NFS）挂载列表。
+
+    列固定为：Filesystem Size Used Avail Use% Mounted on（-P 保证不折行）。
+    过滤掉 tmpfs / overlay / devtmpfs 等噪声，只保留真实存储。
+    """
+    disks = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cols = line.split()
+        if len(cols) < 6:
+            continue
+        fs = cols[0]
+        if not (fs.startswith("/dev/") or DF_NFS_RE.match(fs)):
+            continue
+        usep = cols[4]
+        if not usep.endswith("%"):
+            continue
+        try:
+            pct = int(usep.rstrip("%"))
+        except ValueError:
+            continue
+        disks.append({
+            "fs": fs, "size": cols[1], "used": cols[2],
+            "avail": cols[3], "pct": pct, "mount": " ".join(cols[5:]),
+        })
+    return disks
+
+
 def parse_proc_map(text, containers_by_id):
     """把 Phase2 输出映射到容器。返回 {pid: {...}}"""
     result = {}
@@ -553,6 +587,7 @@ def check_server(ip, label):
         "chips": [], "npu_procs": [],
         "containers_running": [], "containers_exited": [],
         "docker_error": "", "duration_ms": 0,
+        "disks": [],
     }
     ok, stdout, stderr = ssh_run(ip, PHASE1_CMD)
     if not ok or "@@H" not in stdout:
@@ -597,6 +632,9 @@ def check_server(ip, label):
     out["containers_running"] = running
     out["containers_exited"] = exited
 
+    # 磁盘空间（本地块设备 + NFS 网络盘）
+    out["disks"] = parse_disks(sec["F"])
+
     containers_by_id = {c["id"]: c for c in running + exited}
 
     # Phase 2：解析 NPU 进程的 cgroup -> 容器
@@ -634,8 +672,8 @@ def check_server(ip, label):
 
 
 # ----------------------------------------------------------------------------
-# 设备互通检查（只读）：各设备互相 ping（管理网层）+ 汇总本机 NPU 互联口链路状态
-#   仅执行 ping -c 2 与 hccn_tool -i N -link -g（都是查询/探测，不做任何变更）
+# 设备互通检查（只读）：各设备互相 ping（管理网层）
+#   仅执行 ping -c 2（查询/探测，不做任何变更）
 # ----------------------------------------------------------------------------
 # ping -q 汇总行：N packets transmitted, M received, P% packet loss
 PING_RE = re.compile(r"(\d+)\s+packets transmitted,\s*(\d+)\s+received,\s*([\d.]+)%\s*packet loss")
@@ -646,28 +684,24 @@ MESH_TIMEOUT = 90
 
 
 def mesh_cmd(peers):
-    """构造一条只读远程命令：对各 peer 依次 ping，并汇总本机 NPU 互联口链路状态。"""
+    """构造一条只读远程命令：对各 peer 依次 ping。"""
     parts = ["echo @@M"]
     for p in peers:
         parts.append("echo 'PING<<%s>>'" % p)
         # -c 2：2 个包；-W 2：每个包最多等 2s；-q：只输出汇总
         parts.append("ping -c 2 -W 2 -q %s 2>&1 | tail -n 3" % p)
-    parts.append("echo @@K")
-    parts.append("for i in 0 1 2 3 4 5 6 7; do echo \"LINK<<$i>>\"; "
-                 "hccn_tool -i $i -link -g 2>&1 | head -n 3; done")
     parts.append("echo @@E")
     return "; ".join(parts)
 
 
 def parse_mesh(text):
-    """解析 mesh_cmd 输出 -> (targets, npu)。"""
-    ping_part, link_part = (text.split("@@K", 1) + [""])[:2]
-    if "@@E" in link_part:
-        link_part = link_part.split("@@E", 1)[0]
+    """解析 mesh_cmd 输出 -> targets。"""
+    if "@@E" in text:
+        text = text.split("@@E", 1)[0]
 
     targets = []
-    for m in re.finditer(r"^PING<<(.+?)>>\s*$([\s\S]*?)(?=^PING<<|^@@K|\Z)",
-                         ping_part, re.M):
+    for m in re.finditer(r"^PING<<(.+?)>>\s*$([\s\S]*?)(?=^PING<<|\Z)",
+                         text, re.M):
         ip = m.group(1).strip()
         blob = m.group(2).strip()
         rec = {"ip": ip, "sent": None, "recv": None, "loss": None,
@@ -684,26 +718,20 @@ def parse_mesh(text):
         elif "not found" in blob:
             rec["note"] = "no-ping"
         targets.append(rec)
-
-    npu = {"available": False, "up": 0, "total": 0}
-    npu["total"] = len(re.findall(r"^LINK<<\d+>>", link_part, re.M))
-    npu["up"] = len(re.findall(r"link status:\s*UP", link_part, re.I))
-    npu["available"] = "link status:" in link_part
-    return targets, npu
+    return targets
 
 
 def check_mesh(ip, peers):
     """从 ip 这台机器去 ping 其它设备（只读），返回该机的一行结果。"""
     t0 = time.time()
-    out = {"ip": ip, "ok": False, "error": "", "targets": [],
-           "npu": {"available": False, "up": 0, "total": 0}, "duration_ms": 0}
+    out = {"ip": ip, "ok": False, "error": "", "targets": [], "duration_ms": 0}
     peers = [p for p in peers if p != ip and IP_RE.match(p or "")]
     ok, stdout, stderr = ssh_run(ip, mesh_cmd(peers), timeout=MESH_TIMEOUT)
     if not ok or "@@M" not in stdout:
         out["error"] = friendly_ssh_error(stderr)
         out["duration_ms"] = int((time.time() - t0) * 1000)
         return out
-    out["targets"], out["npu"] = parse_mesh(stdout)
+    out["targets"] = parse_mesh(stdout)
     out["ok"] = True
     out["duration_ms"] = int((time.time() - t0) * 1000)
     return out
@@ -814,6 +842,20 @@ PAGE = r"""<!DOCTYPE html>
   .tile.full .t-num{color:var(--busy)} .tile.bad .t-num{color:var(--crit)}
   .tile .t-lb{font-size:11px;color:var(--dim)}
   .tile .t-prob{font-size:11px;color:var(--crit);margin-top:5px}
+  /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
+  .tile.mine{box-shadow:0 0 0 1px rgba(63,185,80,.55),0 0 14px rgba(63,185,80,.16)}
+  .tile .t-mine{margin-top:6px;font-size:10px;color:#6ee787;
+                background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.35);
+                border-radius:6px;padding:2px 6px;
+                white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 顶上小卡片：磁盘使用率（取占用最高的挂载点） */
+  .tile .t-disk{margin-top:5px;font-size:11px;color:var(--dim);
+                white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tile .t-disk.warn{color:var(--warn)}
+  .tile .t-disk.crit{color:var(--crit);font-weight:600}
+  /* 详情卡片：磁盘进度条 */
+  .dbar{height:6px;background:#232a36;border-radius:4px;overflow:hidden;min-width:90px}
+  .dbar > i{display:block;height:100%;background:var(--acc)}
   button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
   button.mini{padding:4px 9px;font-size:11px;font-weight:500}
   .overlay{position:fixed;inset:0;background:rgba(1,4,9,.72);display:none;
@@ -844,7 +886,6 @@ PAGE = r"""<!DOCTYPE html>
   table.mesh th{background:var(--panel2);border-color:var(--line);color:var(--dim);
                 font-weight:600;text-align:center}
   table.mesh th.mesh-rowh{text-align:left;min-width:150px}
-  table.mesh th.mesh-npuh{background:var(--panel2);border-color:var(--line)}
   .mesh-ok{background:rgba(63,185,80,.18);color:var(--ok);border-color:rgba(63,185,80,.45)!important;
            font-weight:700}
   .mesh-warn{background:rgba(210,153,34,.18);color:var(--warn);border-color:rgba(210,153,34,.45)!important}
@@ -853,7 +894,6 @@ PAGE = r"""<!DOCTYPE html>
   .mesh-pend{background:var(--panel2);color:var(--dim);border-style:dashed!important;
              border-color:var(--line)!important}
   .mesh-diag{background:transparent;color:#30363d}
-  .mesh-npu{background:var(--panel2);border-color:var(--line)!important;font-size:11px;color:var(--dim)}
   .mesh-legend{font-size:11px;color:var(--dim);line-height:1.9;margin-top:10px}
   .mesh-legend b{color:var(--fg)}
   .mesh-sum{margin-bottom:10px;font-size:12px}
@@ -982,14 +1022,14 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="mbody">
       <div class="muted" style="margin-bottom:10px;font-size:12px">
-        从每台设备只读地去 ping 其它设备的 IP（管理网层，各 2 个包），并汇总该机 NPU 互联口（RoCE）链路状态。
+        从每台设备只读地去 ping 其它设备的 IP（管理网层，各 2 个包）。
         行 = 发起方，列 = 目标方。<span id="mesh-time"></span>
       </div>
       <div id="mesh-body"><div class="loading">正在检查…</div></div>
     </div>
     <div class="mfoot">
-      只读探测：仅执行 <span class="mono">ping -c 2 -W 2</span> 与 <span class="mono">hccn_tool -i N -link -g</span>，不做任何变更。<br>
-      ping 反映设备间的<b>网络可达性</b>（需目标允许 ICMP）；NPU 互联口 UP/DOWN 反映 NPU 间通信<b>链路</b>是否就绪。
+      只读探测：仅执行 <span class="mono">ping -c 2 -W 2</span>，不做任何变更。<br>
+      ping 反映设备间的<b>网络可达性</b>（需目标允许 ICMP）。
     </div>
   </div>
 </div>
@@ -1045,12 +1085,36 @@ function renderBoard(){
     }else{
       num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
     }
-    const cls = prob ? "bad" : ((s.ok && s.card_total>0 && s.card_idle===0) ? "full" : "ok");
+    let cls = prob ? "bad" : ((s.ok && s.card_total>0 && s.card_idle===0) ? "full" : "ok");
+    // 磁盘：取占用率最高的挂载点做一行紧凑提示（≥90% 红、≥80% 黄）
+    let diskLine = "";
+    if(s.ok && s.disks && s.disks.length){
+      const worst = s.disks.reduce((a,b)=> b.pct>a.pct ? b : a);
+      const dc = worst.pct>=90 ? " crit" : (worst.pct>=80 ? " warn" : "");
+      const tip = s.disks.map(d=>`${d.mount}  ${d.pct}%  (${d.used}/${d.size})`).join("\n");
+      diskLine = `<div class="t-disk${dc}" title="磁盘使用率：\n${esc(tip)}">💾 ${esc(worst.mount)} ${worst.pct}%</div>`;
+    }
+    // 本机 NPU 进程里命中「我的」关键词的容器名（去重；非容器类归属不计入）
+    const NON_CONT = ["未解析","宿主机进程","K8s Pod","容器(未在列表中)"];
+    const myProcs = s.ok ? s.npu_procs.filter(p=>isMine(p.container)||isMine(p.name)) : [];
+    const myConts = [...new Set(myProcs.map(p=>p.container).filter(c=>c && NON_CONT.indexOf(c)<0))];
+    let mineLine = "";
+    if(myProcs.length){
+      cls += " mine";
+      if(myConts.length){
+        const more = myConts.length>1 ? ` 等 ${myConts.length} 个` : "";
+        mineLine = `<div class="t-mine" title="我的容器：${esc(myConts.join('、'))}">★ 我的容器：${esc(myConts[0])}${more}</div>`;
+      }else{
+        mineLine = `<div class="t-mine" title="我的进程 ${myProcs.length} 个（非容器）">★ 我的进程 ${myProcs.length} 个</div>`;
+      }
+    }
     return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
       <div class="t-ip mono">${esc(s.ip)}</div>
       ${host}
       ${model}
       ${num}
+      ${diskLine}
+      ${mineLine}
       ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
     </div>`;
   }).join("");
@@ -1135,6 +1199,22 @@ function contRows(list){
   }).join("");
 }
 
+function diskRows(disks){
+  if(!disks || !disks.length) return `<div class="muted" style="padding:2px 0 8px">无数据</div>`;
+  return disks.slice().sort((a,b)=>b.pct-a.pct).map(d=>{
+    const color = d.pct>=90 ? "#f85149" : (d.pct>=80 ? "#d29922" : "var(--acc)");
+    const emph = d.pct>=80 ? `style="color:${color};font-weight:600"` : "";
+    return `<tr>
+      <td class="mono">${esc(d.mount)}</td>
+      <td class="muted mono" title="${esc(d.fs)}">${esc(d.used)}</td>
+      <td class="muted mono">${esc(d.size)}</td>
+      <td class="muted mono">${esc(d.avail)}</td>
+      <td class="mono" ${emph}>${d.pct}%</td>
+      <td style="width:150px"><div class="dbar"><i style="width:${Math.min(100,d.pct)}%;background:${color}"></i></div></td>
+    </tr>`;
+  }).join("");
+}
+
 function renderServer(s){
   let dot;
   if(!s.ok) dot = `<span class="dot off"></span>`;
@@ -1161,6 +1241,10 @@ function renderServer(s){
       ${s.containers_exited.length?`<details class="sec"><summary>已退出 / 停止的容器（${s.containers_exited.length}）</summary>
         <table><thead><tr><th>容器名</th><th>ID</th><th>状态</th><th>镜像</th></tr></thead>
         <tbody>${contRows(s.containers_exited)}</tbody></table></details>`:""}
+      <div class="sec-title">磁盘空间（${(s.disks||[]).length} 个挂载点，按使用率排序）</div>
+      ${(s.disks&&s.disks.length)?`<table><thead><tr>
+        <th>挂载点</th><th>已用</th><th>总量</th><th>可用</th><th>使用率</th><th>占用</th>
+      </tr></thead><tbody>${diskRows(s.disks)}</tbody></table>`:diskRows(s.disks)}
     </div>`;
   }
   return `<div class="card">
@@ -1469,7 +1553,7 @@ async function rekeyDevice(ip){
 }
 
 // ---------------- 设备互通检查 ----------------
-let MESH = {};   // ip -> row（该机互相 ping 的结果 + 本机 NPU 互联口状态）
+let MESH = {};   // ip -> row（该机互相 ping 的结果）
 
 function openMesh(){
   document.getElementById("mesh-overlay").classList.add("show");
@@ -1489,15 +1573,6 @@ function meshCell(srcIp, dstIp){
   if(t.loss === 0) return `<td class="mesh-ok" title="0% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">✓</td>`;
   if(t.recv > 0) return `<td class="mesh-warn" title="${t.loss}% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">${t.loss}%</td>`;
   return `<td class="mesh-bad" title="100% 丢包（${esc(t.raw||"无响应")}）">✗</td>`;
-}
-
-function meshNpu(row){
-  if(!row) return `<td class="mesh-npu">…</td>`;
-  if(!row.ok) return `<td class="mesh-npu" style="color:var(--crit)">✗ 不可达</td>`;
-  const n = row.npu || {};
-  if(!n.available) return `<td class="mesh-npu" title="该机没有 hccn_tool">无 hccn_tool</td>`;
-  const col = n.up===n.total ? "var(--ok)" : (n.up>0 ? "var(--warn)" : "var(--crit)");
-  return `<td class="mesh-npu">互联口 <b style="color:${col}">${n.up}/${n.total}</b> UP</td>`;
 }
 
 function renderMesh(){
@@ -1536,7 +1611,6 @@ function renderMesh(){
         ${labelOf(s)?`<div class="muted" style="font-size:11px">${esc(labelOf(s))}</div>`:""}
       </th>
       ${cells}
-      ${meshNpu(MESH[s])}
     </tr>`;
   }).join("");
 
@@ -1546,7 +1620,7 @@ function renderMesh(){
     </div>`;
 
   el.innerHTML = `${sum}<div class="mesh-wrap"><table class="mesh">
-      <thead><tr><th class="mesh-rowh">发起方 ↓ ／ 目标方 →</th>${head}<th class="mesh-npuh">NPU 互联</th></tr></thead>
+      <thead><tr><th class="mesh-rowh">发起方 ↓ ／ 目标方 →</th>${head}</tr></thead>
       <tbody>${rows}</tbody></table></div>${legend}`;
 }
 
@@ -1566,7 +1640,7 @@ async function runMesh(){
         MESH[ip] = d.row;
         if(d.checked_at) document.getElementById("mesh-time").textContent = "（检查于 "+d.checked_at+"）";
       }catch(e){
-        MESH[ip] = {ip, ok:false, error:String(e), targets:[], npu:{available:false,up:0,total:0}};
+        MESH[ip] = {ip, ok:false, error:String(e), targets:[]};
       }
       renderMesh();
     }));
