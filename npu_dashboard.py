@@ -2083,9 +2083,26 @@ def run_with_tray(port, srv):
     return True
 
 
+def _single_instance_mutex(port):
+    """Windows 命名互斥体防重复启动。注意：HTTPServer 默认开 SO_REUSEADDR，
+    在 Windows 上第二个进程能再次绑定同一端口（不会报错），所以光靠 bind
+    失败拦不住重复实例，必须用互斥体。返回 False = 已有实例在跑。"""
+    if os.name != "nt":
+        return True
+    import ctypes
+    import ctypes.wintypes as wt
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\NPU-Dashboard-%d" % port)
+    return ctypes.windll.kernel32.GetLastError() != 183   # 183 = ERROR_ALREADY_EXISTS
+
+
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
     url = "http://127.0.0.1:%d/" % port
+    if not _single_instance_mutex(port):
+        print("already running -> %s" % url)
+        if sys.stdout is None:   # pythonw 无窗口：把面板打开后安静退出
+            webbrowser.open(url)
+        return
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     except OSError:
