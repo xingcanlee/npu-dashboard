@@ -849,11 +849,6 @@ PAGE = r"""<!DOCTYPE html>
                 background:rgba(63,185,80,.12);border:1px solid rgba(63,185,80,.35);
                 border-radius:6px;padding:2px 6px;
                 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  /* 顶上小卡片：磁盘使用率（取占用最高的挂载点） */
-  .tile .t-disk{margin-top:5px;font-size:11px;color:var(--dim);
-                white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .tile .t-disk.warn{color:var(--warn)}
-  .tile .t-disk.crit{color:var(--crit);font-weight:600}
   /* 详情卡片：磁盘进度条 */
   .dbar{height:6px;background:#232a36;border-radius:4px;overflow:hidden;min-width:90px}
   .dbar > i{display:block;height:100%;background:var(--acc)}
@@ -1109,15 +1104,7 @@ function renderBoard(){
       num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
     }
     let cls = prob ? "bad" : ((s.ok && s.card_total>0 && s.card_idle===0) ? "full" : "ok");
-    // 磁盘：取占用率最高的挂载点做一行紧凑提示（≥90% 红、≥80% 黄）
-    let diskLine = "";
-    if(s.ok && s.disks && s.disks.length){
-      const worst = s.disks.reduce((a,b)=> b.pct>a.pct ? b : a);
-      const dc = worst.pct>=95 ? " crit" : (worst.pct>=85 ? " warn" : "");
-      const tip = s.disks.map(d=>`${d.mount}  ${d.pct}%  (${d.used}/${d.size})`).join("\n");
-      diskLine = `<div class="t-disk${dc}" title="磁盘使用率：\n${esc(tip)}">💾 ${esc(worst.mount)} ${worst.pct}%</div>`;
-    }
-    // 本机 NPU 进程里命中「我的」关键词的容器名（去重；非容器类归属不计入）
+    // 本机 NPU 进程里命中「我的」关键词的容器名（去重；非容器归属不计入）
     const NON_CONT = ["未解析","宿主机进程","K8s Pod","容器(未在列表中)"];
     const myProcs = s.ok ? s.npu_procs.filter(p=>isMine(p.container)||isMine(p.name)) : [];
     const myConts = [...new Set(myProcs.map(p=>p.container).filter(c=>c && NON_CONT.indexOf(c)<0))];
@@ -1136,7 +1123,6 @@ function renderBoard(){
       ${host}
       ${model}
       ${num}
-      ${diskLine}
       ${mineLine}
       ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
     </div>`;
