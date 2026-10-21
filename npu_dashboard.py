@@ -775,7 +775,6 @@ PAGE = r"""<!DOCTYPE html>
   .dot.warn{background:var(--warn)}
   .ip{font-weight:700;font-size:14px}
   .lbl{color:var(--dim)}
-  .host{color:var(--dim);font-size:11px;opacity:.9}
   .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
        color:var(--dim)}
   .cbody{padding:12px 14px}
@@ -1259,6 +1258,7 @@ function renderServer(s){
   // 标题行精简：备注为主、IP 次要；型号 / uptime / load / npu-smi 版本收进悬停提示
   const lbl = s.label && s.label !== s.ip ? s.label : "";
   const tip = [
+    s.hostname?`主机名 ${s.hostname}`:"",
     s.npu_model?`NPU ${s.npu_model}${s.npu_soc?"："+s.npu_soc:""}`:"",
     s.npu_version?`npu-smi ${s.npu_version}`:"",
     s.uptime||"",
@@ -1270,7 +1270,6 @@ function renderServer(s){
       ${dot}
       <span class="ip mono">${esc(s.ip)}</span>
       ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
-      ${s.hostname?`<span class="host mono">${esc(s.hostname)}</span>`:""}
       ${(s.npu_ms!=null && s.npu_ms>20000)?`<span class="tag mono" style="color:#f85149;border-color:#f85149">npu-smi 响应 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
       ${s.problem?`<span class="tag" style="color:#f85149;border-color:#f85149">⚠ ${esc(s.problem)}</span>`:""}
       <span class="spacer"></span>
