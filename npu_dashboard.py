@@ -856,6 +856,24 @@ PAGE = r"""<!DOCTYPE html>
   /* 详情卡片：磁盘进度条 */
   .dbar{height:6px;background:#232a36;border-radius:4px;overflow:hidden;min-width:90px}
   .dbar > i{display:block;height:100%;background:var(--acc)}
+  /* 右侧设备目录：点击快速滚动到对应机器的详情卡片 */
+  #toc{position:fixed;right:10px;top:110px;bottom:60px;width:172px;z-index:40;
+       background:var(--panel);border:1px solid var(--line);border-radius:10px;
+       display:flex;flex-direction:column;overflow:hidden}
+  #toc .toc-title{font-size:11px;color:var(--dim);padding:7px 9px 5px;
+                  border-bottom:1px solid var(--line);flex:none}
+  #toc .toc-list{overflow-y:auto;padding:4px;flex:1;min-height:0}
+  .toc-item{display:flex;align-items:center;gap:6px;padding:4px 7px;border-radius:6px;
+            cursor:pointer;font-size:11.5px;color:var(--fg);min-width:0}
+  .toc-item:hover{background:var(--panel2)}
+  .toc-item.active{background:rgba(88,166,255,.16)}
+  .toc-item .dot{flex:none}
+  .toc-item .mono{flex:none}
+  .toc-item .ti-label{flex:1;min-width:0;white-space:nowrap;overflow:hidden;
+                      text-overflow:ellipsis;color:var(--dim)}
+  .toc-item.active .ti-label{color:var(--fg)}
+  #wrap .card{scroll-margin-top:112px}
+  @media(max-width:1360px){#toc{display:none}}
   button.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
   button.mini{padding:4px 9px;font-size:11px;font-weight:500}
   .overlay{position:fixed;inset:0;background:rgba(1,4,9,.72);display:none;
@@ -954,6 +972,10 @@ PAGE = r"""<!DOCTYPE html>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
   <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
 </header>
+<nav id="toc" title="设备目录：点击快速跳转到对应机器">
+  <div class="toc-title">设备目录</div>
+  <div class="toc-list" id="toc-list"></div>
+</nav>
 <div class="wrap" id="wrap">
   <div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>
 </div>
@@ -1247,7 +1269,7 @@ function renderServer(s){
       </tr></thead><tbody>${diskRows(s.disks)}</tbody></table>`:diskRows(s.disks)}
     </div>`;
   }
-  return `<div class="card">
+  return `<div class="card" id="srv-${esc(s.ip)}">
     <div class="chead">
       ${dot}
       <span class="ip mono">${esc(s.ip)}</span>
@@ -1295,7 +1317,7 @@ function summary(){
 }
 
 function skeletonCard(m){
-  return `<div class="card">
+  return `<div class="card" id="srv-${esc(m.ip)}">
     <div class="chead"><span class="dot" style="background:#58a6ff"></span>
       <span class="ip mono">${esc(m.ip)}</span>
       <span class="lbl">${esc(m.label)}</span>
@@ -1303,11 +1325,82 @@ function skeletonCard(m){
     <div class="cbody"><div class="loading">正在检查…</div></div></div>`;
 }
 
+// ---------------- 设备目录（右侧，点击快速跳转） ----------------
+let tocActiveIp = null;   // 目录高亮指向的机器
+let tocLockIp = null;     // 刚点了跳转：短暂锁定，重绘后重新对准目标卡片
+let tocLockAt = 0;
+
+function tocMarkActive(ip){
+  tocActiveIp = ip;
+  document.querySelectorAll(".toc-item").forEach(it=>
+    it.classList.toggle("active", it.dataset.ip === ip));
+}
+
+function renderTOC(){
+  const list = document.getElementById("toc-list");
+  if(!list) return;
+  list.innerHTML = META.map(m=>{
+    const s = STATE[m.ip];
+    // 点位颜色：蓝=检查中，绿=正常，黄=有异常但在线，红=不可达/失败
+    const c = !s ? "#58a6ff" : (s.ok ? (s.problem ? "#d29922" : "#3fb950") : "#f85149");
+    const lbl = (m.label && m.label !== m.ip) ? m.label : "";
+    return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(m.label || m.ip)}">
+      <span class="dot" style="background:${c}"></span>
+      <span class="mono">${esc(m.ip)}</span>
+      ${lbl?`<span class="ti-label">${esc(lbl)}</span>`:""}
+    </div>`;
+  }).join("");
+}
+function tocJump(ip){
+  const card = document.getElementById("srv-" + ip);
+  if(!card) return;
+  tocLockIp = ip; tocLockAt = Date.now();
+  // 不用平滑动画：部分内嵌浏览器里 behavior:'smooth' 会整个不动，即时跳转最可靠
+  card.scrollIntoView({block:"start"});
+  tocMarkActive(ip);
+}
+// 页面滚动时同步目录高亮（当前可见的最上面一台）
+let tocRaf = null;
+window.addEventListener("scroll", ()=>{
+  if(tocRaf) return;
+  tocRaf = requestAnimationFrame(()=>{
+    tocRaf = null;
+    let cur = null;
+    for(const it of document.querySelectorAll(".toc-item")){
+      const c = document.getElementById("srv-" + it.dataset.ip);
+      if(c && c.getBoundingClientRect().top <= 120) cur = it;
+    }
+    if(cur && cur.dataset.ip !== tocActiveIp) tocMarkActive(cur.dataset.ip);
+  });
+}, {passive:true});
+
 function renderAll(){
+  const savedY = window.scrollY;   // 渲染会整体替换 DOM：先记住滚动位置
+  // 锚点：当前正在看的机器卡片（在视口内才锚定）
+  const aEl = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
+  const aTop = aEl ? aEl.getBoundingClientRect().top : null;
+  const anchorTop = (aTop != null && aTop >= 0 && aTop <= window.innerHeight) ? aTop : null;
   document.getElementById("wrap").innerHTML =
     renderBoard() +
     META.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
   summary();
+  renderTOC();
+  requestAnimationFrame(()=>{
+    // 刚点了目录跳转：重绘后重新对准目标卡片（跳转后 1.5s 内的重绘不打断定位）
+    if(tocLockIp && (Date.now() - tocLockAt) < 1500){
+      const c = document.getElementById("srv-" + tocLockIp);
+      if(c){ c.scrollIntoView({block:"start"}); return; }
+    }
+    const el = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
+    if(anchorTop != null && el){
+      // 锚定补偿：上方卡片高度变化（如骨架变全量）时按差值修正，卡片不漂移
+      const delta = el.getBoundingClientRect().top - anchorTop;
+      if(Math.abs(delta) > 1) window.scrollTo(0, savedY + delta);
+      return;
+    }
+    // 其余情况：恢复刷新前的滚动位置（自动刷新不再把页面顶回顶部）
+    if(Math.abs(window.scrollY - savedY) > 1) window.scrollTo(0, savedY);
+  });
 }
 
 let running = false;
