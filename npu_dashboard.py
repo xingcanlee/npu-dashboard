@@ -22,6 +22,11 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+# pythonw（无窗口）下派生控制台程序（ssh / ssh-keygen / powershell）时，
+# Windows 会为每个子进程新建一个控制台窗口——自动刷新时表现为疯狂弹窗。
+# 统一压掉；只有「安装公钥」那个有意弹窗的 cmd 例外（见 spawn_key_install）。
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
 # pythonw（无窗口）模式下 stdout/stderr 是 None：把日志接到本地文件，避免 print 崩溃
 if sys.stdout is None or sys.stderr is None:
     try:
@@ -209,7 +214,8 @@ def read_pubkey():
     try:
         p = subprocess.run(["ssh-keygen", "-y", "-f", key], capture_output=True,
                            stdin=subprocess.DEVNULL, encoding="utf-8",
-                           errors="replace", timeout=10)
+                           errors="replace", timeout=10,
+                           creationflags=CREATE_NO_WINDOW)
     except Exception as e:  # noqa: BLE001
         return "", "无法派生公钥：%s" % e
     if p.returncode == 0 and (p.stdout or "").strip():
@@ -331,6 +337,7 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
             errors="replace",
             timeout=timeout,
             env=env,
+            creationflags=CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired:
         return False, "", "SSH 超时（%ds）" % timeout
@@ -2022,7 +2029,8 @@ def set_autostart(enable):
               "$s.Save()").format(lnk=lnk, exe=exe, script=script,
                                   wd=os.path.dirname(script))
         subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                       check=True, capture_output=True)
+                       check=True, capture_output=True,
+                       creationflags=CREATE_NO_WINDOW)
     elif os.path.exists(lnk):
         os.remove(lnk)
 
