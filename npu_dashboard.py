@@ -791,7 +791,7 @@ PAGE = r"""<!DOCTYPE html>
          background:var(--panel2);border-bottom:1px solid var(--line);flex-wrap:wrap}
   .dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
   .dot.on{background:var(--ok)} .dot.off{background:var(--crit)}
-  .dot.warn{background:var(--warn)}
+  .dot.warn{background:var(--warn)} .dot.full{background:var(--busy)}
   .ip{font-weight:700;font-size:14px}
   .lbl{color:var(--dim)}
   .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
@@ -1102,6 +1102,18 @@ function serverProblem(s){
   return s.problem || "";
 }
 
+// 统一状态判定：磁贴左边框 / 目录点位 / 卡片圆点共用同一套语义
+// pend=检查中(蓝) bad=不通(红) prob=有异常(黄) full=空闲卡0(紫) ok=正常(绿)
+function serverState(s){
+  if(!s) return "pend";
+  if(!s.ok) return "bad";
+  if(serverProblem(s)) return "prob";
+  if(s.card_total>0 && s.card_idle===0) return "full";
+  return "ok";
+}
+const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
+                      full:"#a371f7", ok:"#3fb950" };
+
 function renderBoard(){
   const tiles = META.map(m=>{
     const s = STATE[m.ip];
@@ -1243,9 +1255,11 @@ function diskRows(disks){
 }
 
 function renderServer(s){
+  const st = serverState(s);
   let dot;
-  if(!s.ok) dot = `<span class="dot off"></span>`;
-  else if(s.problem) dot = `<span class="dot warn"></span>`;
+  if(st==="bad") dot = `<span class="dot off"></span>`;
+  else if(st==="prob") dot = `<span class="dot warn"></span>`;
+  else if(st==="full") dot = `<span class="dot full"></span>`;
   else dot = `<span class="dot on"></span>`;
   let body;
   if(!s.ok){
@@ -1351,10 +1365,15 @@ function renderTOC(){
   if(!list) return;
   list.innerHTML = META.map(m=>{
     const s = STATE[m.ip];
-    // 点位颜色：蓝=检查中，绿=正常，黄=有异常但在线，红=不可达/失败
-    const c = !s ? "#58a6ff" : (s.ok ? (s.problem ? "#d29922" : "#3fb950") : "#f85149");
+    // 点位与磁贴/卡片同一套状态：蓝检查中 红不通 黄异常 紫满负荷 绿正常
+    const st = serverState(s);
+    const c = STATE_COLOR[st];
     const lbl = (m.label && m.label !== m.ip) ? m.label : "";
-    return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(m.label || m.ip)}">
+    const note = st==="bad" ? ("✗ " + (s.error || "连接失败"))
+               : st==="prob" ? ("⚠ " + s.problem)
+               : st==="full" ? "空闲卡 0（全部被占用）" : "";
+    const title = (m.label || m.ip) + (note ? "　" + note : "");
+    return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(title)}">
       <span class="dot" style="background:${c}"></span>
       ${lbl?`<span class="mono">${esc(m.ip)}</span><span class="ti-label">${esc(lbl)}</span>`
            :`<span class="ti-label mono">${esc(m.ip)}</span>`}
