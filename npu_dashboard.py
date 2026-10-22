@@ -860,8 +860,6 @@ PAGE = r"""<!DOCTYPE html>
   .tile .t-ip{font-weight:700;font-size:13px}
   .tile .t-host{color:var(--dim);font-size:11px;margin-top:1px;
                 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .tile .t-lbl{margin-top:2px;font-size:11px;color:var(--fg);
-               white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile .t-top{margin-top:4px;font-size:11px;color:var(--dim);
                white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile .t-num{font-size:26px;font-weight:700;line-height:1.15;margin-top:6px;color:var(--ok)}
@@ -1149,8 +1147,13 @@ function renderBoard(){
     const prob = serverProblem(s);
     const probShort = prob ? prob.split(/[：，]/)[0] : "";
     const lbl = m.label && m.label !== m.ip ? m.label : "";
-    const lblLine = lbl ? `<div class="t-lbl" title="${esc(lbl)}">${esc(lbl)}</div>` : "";
-    const model = s.npu_model?`<div class="t-host mono" title="${esc(s.npu_soc||s.npu_model)}">NPU ${esc(s.npu_model)}</div>`:"";
+    // 备注与 NPU 型号同一行、同一（mono）字体：小巧灵 · NPU Ascend910
+    const infoBits = [];
+    if (lbl) infoBits.push(esc(lbl));
+    if (s.npu_model) infoBits.push("NPU " + esc(s.npu_model));
+    const infoTitle = [s.npu_soc ? "NPU " + s.npu_soc : "", lbl].filter(Boolean).join(" · ");
+    const infoLine = infoBits.length
+      ? `<div class="t-host mono"${infoTitle?` title="${esc(infoTitle)}"`:""}>${infoBits.join(" · ")}</div>` : "";
     // 占卡最多的容器：按容器聚合、数被占的不同 NPU 卡号，取最多者（并列取先出现者）
     let topLine = "";
     if(s.ok && (s.npu_procs||[]).length){
@@ -1191,8 +1194,7 @@ function renderBoard(){
     }
     return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
       <div class="t-ip mono">${esc(s.ip)}</div>
-      ${lblLine}
-      ${model}
+      ${infoLine}
       ${num}
       ${topLine}
       ${mineLine}
