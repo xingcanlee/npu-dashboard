@@ -17,8 +17,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -858,6 +860,10 @@ PAGE = r"""<!DOCTYPE html>
   .tile .t-ip{font-weight:700;font-size:13px}
   .tile .t-host{color:var(--dim);font-size:11px;margin-top:1px;
                 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tile .t-lbl{margin-top:2px;font-size:11px;color:var(--fg);
+               white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .tile .t-top{margin-top:4px;font-size:11px;color:var(--dim);
+               white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile .t-num{font-size:26px;font-weight:700;line-height:1.15;margin-top:6px;color:var(--ok)}
   .tile .t-tot{font-size:14px;color:var(--dim);font-weight:400}
   .tile.full .t-num{color:var(--busy)} .tile.partial .t-num{color:#2dd4bf}
@@ -1134,14 +1140,30 @@ function renderBoard(){
   const tiles = META.map(m=>{
     const s = STATE[m.ip];
     if(!s){
+      const lb0 = m.label && m.label !== m.ip ? `<div class="t-lbl">${esc(m.label)}</div>` : "";
       return `<div class="tile pend" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
         <div class="t-ip mono">${esc(m.ip)}</div>
+        ${lb0}
         <div class="t-lb">检查中…</div></div>`;
     }
     const prob = serverProblem(s);
     const probShort = prob ? prob.split(/[：，]/)[0] : "";
-    const host = s.hostname?`<div class="t-host mono">${esc(s.hostname)}</div>`:"";
+    const lbl = m.label && m.label !== m.ip ? m.label : "";
+    const lblLine = lbl ? `<div class="t-lbl" title="${esc(lbl)}">${esc(lbl)}</div>` : "";
     const model = s.npu_model?`<div class="t-host mono" title="${esc(s.npu_soc||s.npu_model)}">NPU ${esc(s.npu_model)}</div>`:"";
+    // 占卡最多的容器：按容器聚合、数被占的不同 NPU 卡号，取最多者（并列取先出现者）
+    let topLine = "";
+    if(s.ok && (s.npu_procs||[]).length){
+      const agg = {};
+      s.npu_procs.forEach(p=>{
+        const k = p.container || p.name || "?";
+        (agg[k] = agg[k] || {name:k, npus:{}}).npus[p.npu] = 1;
+      });
+      const tops = Object.values(agg).sort((a,b)=>
+        Object.keys(b.npus).length - Object.keys(a.npus).length);
+      const n = Object.keys(tops[0].npus).length;
+      topLine = `<div class="t-top" title="占卡最多的容器：${esc(tops[0].name)}（${n} 张卡）">📦 ${esc(tops[0].name)} · ${n} 卡</div>`;
+    }
     let num;
     if(s.ok && s.card_total>0){
       num = `<div class="t-num">${s.card_idle}<span class="t-tot">/${s.card_total}</span></div>
@@ -1169,9 +1191,10 @@ function renderBoard(){
     }
     return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
       <div class="t-ip mono">${esc(s.ip)}</div>
-      ${host}
+      ${lblLine}
       ${model}
       ${num}
+      ${topLine}
       ${mineLine}
       ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
     </div>`;
@@ -1897,6 +1920,169 @@ async function sortByIp(){
 """
 
 
+# ---------------- Agent 接入：机器可读的状态与自描述指南 ----------------
+# 其他 AI agent 通过这三样感知并使用面板：
+#   1) 发现文件  ~/.npu-dashboard/endpoint.json   （服务启动时写入，含 pid）
+#   2) 自描述指南 GET /agents.md 或 /agent.json   （告诉 agent 怎么找机器、怎么登录、机房规矩）
+#   3) 状态接口  GET /api/agent/status           （空闲名单 free[] / partial[] / full[]）
+
+AGENT_GUIDE_MD = """# NPU 巡检面板 — Agent 指南
+
+本机运行着一个**只读**的昇腾（Ascend）NPU 巡检面板（127.0.0.1:8765），
+维护一批可从本机 SSH 免密访问的 NPU 服务器。需要找空闲 NPU 机器时，按下面做。
+
+## 1. 获取机器状态（机器可读）
+
+    curl -s http://127.0.0.1:8765/api/agent/status
+
+返回 JSON，重点字段：
+
+- `machines[]`：每台机器的 ip / 备注(label) / 主机名 / state / card_idle / card_total /
+  occupied_by（当前占用 NPU 的进程与容器）
+- `free[]`：全部空闲卡可直接使用的机器 IP —— **优先从这里挑**
+- `partial[]`：还有部分空闲卡
+- `full[]`：全部被占用，不要去抢
+- `unavailable[]`：连不上 / 认证失败，跳过
+- state 取值：ok=全空 partial=有空闲卡 full=无空闲卡 prob=有异常 bad=不可达
+
+## 2. 登录机器
+
+本机对清单内机器已配置公钥免密（BatchMode 可用）：
+
+    ssh root@<ip>
+
+完整命令（含私钥路径）见 status 里每台机器的 `ssh_cmd` 字段。
+
+## 3. 机房规矩（重要）
+
+- 面板与巡检 100% 只读；你登机后也请遵守：
+  - 不 kill / stop / rm 他人的容器与进程
+  - 先看 occupied_by，避开别人的任务
+  - 跑训练/推理前用 `npu-smi info` 再确认一次卡确实空闲
+- 卡的占用随时会变，使用前以机器上的实时 `npu-smi info` 为准
+
+## 4. 其他接口
+
+- `GET /api/servers`        机器清单（ip / 备注）
+- `GET /api/check?ip=<ip>`  单机完整巡检（芯片 / 容器 / 磁盘）
+- `GET /agent.json`         本指南的 JSON 版
+- 人看的页面：http://127.0.0.1:8765/
+"""
+
+AGENT_MANIFEST = {
+    "service": "npu-dashboard",
+    "name": "NPU 巡检面板（只读）",
+    "description": "本机维护的昇腾 NPU 服务器池的只读巡检面板；"
+                   "提供空闲机器发现、单机巡检与 SSH 免密登录信息。",
+    "guide": {"markdown": "/agents.md", "json": "/agent.json"},
+    "status_api": {"method": "GET", "path": "/api/agent/status",
+                   "cache_seconds": 30,
+                   "returns": {"free": "全部空闲卡可用的机器 IP 列表",
+                               "partial": "还有部分空闲卡的机器",
+                               "full": "全部被占用的机器",
+                               "unavailable": "不可达/认证失败的机器",
+                               "machines": "逐台明细（含 occupied_by 与 ssh_cmd）"}},
+    "other_endpoints": ["/api/servers", "/api/check?ip=<ip>", "/api/mesh?ip=<ip>"],
+    "usage_rules": [
+        "找空闲机器优先从 free[] 里挑",
+        "full[] 的机器不要去抢占",
+        "登录后遵守只读礼仪：不 kill/stop/rm 他人的容器与进程",
+        "使用前以机器上实时 npu-smi info 为准",
+    ],
+    "human_ui": "http://127.0.0.1:8765/",
+}
+
+_DISCOVERY_DIRNAME = ".npu-dashboard"
+
+
+def _discovery_file():
+    base = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.join(base, _DISCOVERY_DIRNAME, "endpoint.json")
+
+
+def write_discovery(port):
+    """把面板的存在写成发现文件，其他 agent 读它即可感知服务。"""
+    try:
+        d = os.path.dirname(_discovery_file())
+        os.makedirs(d, exist_ok=True)
+        payload = {
+            "service": "npu-dashboard",
+            "url": "http://127.0.0.1:%d/" % port,
+            "status_api": "/api/agent/status",
+            "agent_guide": ["/agents.md", "/agent.json"],
+            "pid": os.getpid(),
+            "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        with open(_discovery_file(), "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def remove_discovery():
+    try:
+        os.remove(_discovery_file())
+    except OSError:
+        pass
+
+
+_AGENT_LOCK = threading.Lock()
+_AGENT_CACHE = {"at": 0.0, "payload": None}
+AGENT_STATUS_TTL = 30.0
+
+
+def agent_status_payload():
+    """汇总全部机器的检查结果（带 30s 缓存，串行刷新防止打爆机器）。"""
+    with _AGENT_LOCK:
+        now = time.time()
+        if _AGENT_CACHE["payload"] and now - _AGENT_CACHE["at"] < AGENT_STATUS_TTL:
+            return _AGENT_CACHE["payload"]
+        devs = enabled_devices()
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            results = list(ex.map(lambda d: check_server(d["ip"], d["label"]), devs))
+        key = resolve_ssh_key() or ""
+        user = ssh_user()
+        machines, groups = [], {"ok": [], "partial": [], "full": [], "prob": [], "bad": []}
+        for s in results:
+            idle, total = s.get("card_idle") or 0, s.get("card_total") or 0
+            if not s.get("ok"):
+                st = "bad"
+            elif s.get("problem"):
+                st = "prob"
+            elif total > 0 and idle == 0:
+                st = "full"
+            elif total > 0 and idle < total:
+                st = "partial"
+            else:
+                st = "ok"
+            groups[st].append(s["ip"])
+            ssh_cmd = ("ssh -i \"%s\" -o BatchMode=yes %s@%s" % (key, user, s["ip"])
+                       if key else "ssh %s@%s" % (user, s["ip"]))
+            machines.append({
+                "ip": s["ip"], "label": s.get("label", ""), "hostname": s.get("hostname", ""),
+                "state": st, "card_idle": idle, "card_total": total,
+                "problem": s.get("problem", ""),
+                "error": "" if s.get("ok") else (s.get("error") or ""),
+                "occupied_by": [{"npu": p.get("npu"), "die": p.get("die"),
+                                 "container": p.get("container"), "name": p.get("name")}
+                                for p in (s.get("npu_procs") or [])][:20],
+                "ssh_cmd": ssh_cmd,
+            })
+        payload = {
+            "service": "npu-dashboard",
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "cache_seconds": AGENT_STATUS_TTL,
+            "usage": "free=全空可直接用 partial=有空闲卡 full=无空闲卡 bad/prob=不可用；规矩见 /agents.md",
+            "ssh_user": user,
+            "machines": machines,
+            "free": groups["ok"], "partial": groups["partial"], "full": groups["full"],
+            "has_problem": groups["prob"], "unavailable": groups["bad"],
+        }
+        _AGENT_CACHE["at"] = time.time()
+        _AGENT_CACHE["payload"] = payload
+        return payload
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, code, ctype, body):
         self.send_response(code)
@@ -1925,6 +2111,17 @@ class Handler(BaseHTTPRequestHandler):
                                    "ssh_key": resolve_ssh_key() or "",
                                    "ssh_user": ssh_user()},
                                   ensure_ascii=False).encode("utf-8"))
+        elif path == "/api/agent/status":
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(agent_status_payload(),
+                                  ensure_ascii=False).encode("utf-8"))
+        elif path in ("/agent.json", "/.well-known/npu-dashboard.json"):
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(AGENT_MANIFEST, ensure_ascii=False,
+                                  indent=2).encode("utf-8"))
+        elif path in ("/agents.md", "/llms.txt"):
+            self._send(200, "text/plain; charset=utf-8",
+                       AGENT_GUIDE_MD.encode("utf-8"))
         elif path == "/api/check":
             qs = parse_qs(parsed.query)
             ip = (qs.get("ip") or [""])[0]
@@ -2137,6 +2334,7 @@ def run_with_tray(port, srv):
             icon.notify("设置失败：%s" % e)
 
     def quit_app(icon, item):
+        remove_discovery()
         icon.stop()
         os._exit(0)
 
@@ -2181,6 +2379,7 @@ def main():
             webbrowser.open(url)
         return
     print("NPU dashboard on %s" % url, flush=True)
+    write_discovery(port)
     if run_with_tray(port, srv):
         return
     print("hint: pip install pystray pillow  ->  tray icon + windowless mode")

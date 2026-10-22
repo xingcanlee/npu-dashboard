@@ -71,6 +71,24 @@ git clone https://gitcode.com/VROOML/npu-dashboard.git "$env:USERPROFILE\npu-das
 
 设备清单只保存 `ip / 备注 / 是否启用`，落盘在本地 `devices.json`（已被 `.gitignore` 排除，不会提交/分发）。
 
+## Agent 接入（机器可读）
+
+面板对本机上的其他 AI agent 自暴露三件套：
+
+1. **发现文件**：`~/.npu-dashboard/endpoint.json`（服务启动时写入，含 pid 与地址）——agent 读它即可感知面板
+2. **自描述指南**：`GET /agents.md`（或 `/agent.json`、`/llms.txt`）——告诉 agent 怎么找机器、怎么登录、机房只读规矩
+3. **状态接口**：`GET /api/agent/status` —— 返回 `free[]`（全空可直接用）/ `partial[]` / `full[]` / `unavailable[]` 名单与逐台明细（含 `occupied_by` 占用进程和开箱即用的 `ssh_cmd`），带 30 秒缓存
+
+给 agent 的一句话：
+
+```text
+读取 http://127.0.0.1:8765/agents.md，按指南从 /api/agent/status 的 free[] 里挑一台空闲 NPU 机器并用 ssh 登录
+```
+
+```powershell
+curl.exe -s http://127.0.0.1:8765/api/agent/status
+```
+
 ## 工作原理
 
 ```
