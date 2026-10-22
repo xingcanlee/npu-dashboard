@@ -792,6 +792,7 @@ PAGE = r"""<!DOCTYPE html>
   .dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
   .dot.on{background:var(--ok)} .dot.off{background:var(--crit)}
   .dot.warn{background:var(--warn)} .dot.full{background:var(--busy)}
+  .dot.partial{background:#2dd4bf}
   .ip{font-weight:700;font-size:14px}
   .lbl{color:var(--dim)}
   .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
@@ -851,6 +852,7 @@ PAGE = r"""<!DOCTYPE html>
   .tile.drag-over{outline:2px dashed var(--acc);outline-offset:2px}
   .tile.ok{border-left-color:var(--ok)}
   .tile.full{border-left-color:var(--busy)}
+  .tile.partial{border-left-color:#2dd4bf}
   .tile.bad{border-left-color:var(--crit);background:rgba(248,81,73,.07)}
   .tile.pend{border-left-color:var(--acc);opacity:.7}
   .tile .t-ip{font-weight:700;font-size:13px}
@@ -858,7 +860,8 @@ PAGE = r"""<!DOCTYPE html>
                 white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .tile .t-num{font-size:26px;font-weight:700;line-height:1.15;margin-top:6px;color:var(--ok)}
   .tile .t-tot{font-size:14px;color:var(--dim);font-weight:400}
-  .tile.full .t-num{color:var(--busy)} .tile.bad .t-num{color:var(--crit)}
+  .tile.full .t-num{color:var(--busy)} .tile.partial .t-num{color:#2dd4bf}
+  .tile.bad .t-num{color:var(--crit)}
   .tile .t-lb{font-size:11px;color:var(--dim)}
   .tile .t-prob{font-size:11px;color:var(--crit);margin-top:5px}
   /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
@@ -876,6 +879,10 @@ PAGE = r"""<!DOCTYPE html>
        display:flex;flex-direction:column;overflow:hidden}
   #toc .toc-title{font-size:11px;color:var(--dim);padding:7px 9px 5px;
                   border-bottom:1px solid var(--line);flex:none}
+  .toc-legend{display:flex;flex-wrap:wrap;gap:3px 9px;padding:5px 9px 7px;
+              font-size:10px;color:var(--dim);border-bottom:1px solid var(--line);flex:none}
+  .toc-legend span{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
+  .toc-legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
   #toc .toc-list{overflow-y:auto;padding:4px;flex:1;min-height:0}
   .toc-item{display:flex;align-items:center;gap:6px;padding:4px 7px;border-radius:6px;
             cursor:pointer;font-size:11.5px;color:var(--fg);min-width:0}
@@ -983,11 +990,19 @@ PAGE = r"""<!DOCTYPE html>
     </select>
   </div>
   <button id="btn" onclick="check()">刷新 / 重新检查</button>
+  <button id="ipbtn" class="ghost" onclick="sortByIp()" title="按 IP 段数字顺序重新排列全部机器（同网段自动聚拢），顺序会保存">按 IP 整理</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
   <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
 </header>
 <nav id="toc" title="设备目录：点击快速跳转到对应机器">
   <div class="toc-title">设备目录</div>
+  <div class="toc-legend">
+    <span><i style="background:#3fb950"></i>全空</span>
+    <span><i style="background:#2dd4bf"></i>部分空</span>
+    <span><i style="background:#a371f7"></i>全占</span>
+    <span><i style="background:#d29922"></i>异常</span>
+    <span><i style="background:#f85149"></i>不通</span>
+  </div>
   <div class="toc-list" id="toc-list"></div>
 </nav>
 <div class="wrap" id="wrap">
@@ -1103,16 +1118,17 @@ function serverProblem(s){
 }
 
 // 统一状态判定：磁贴左边框 / 目录点位 / 卡片圆点共用同一套语义
-// pend=检查中(蓝) bad=不通(红) prob=有异常(黄) full=空闲卡0(紫) ok=正常(绿)
+// pend=检查中(蓝) bad=不通(红) prob=有异常(黄) full=全占(紫) partial=部分空(青) ok=全空(绿)
 function serverState(s){
   if(!s) return "pend";
   if(!s.ok) return "bad";
   if(serverProblem(s)) return "prob";
   if(s.card_total>0 && s.card_idle===0) return "full";
-  return "ok";
+  if(s.card_total>0 && s.card_idle<s.card_total) return "partial";
+  return "ok";   // 全部空闲
 }
 const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
-                      full:"#a371f7", ok:"#3fb950" };
+                      full:"#a371f7", partial:"#2dd4bf", ok:"#3fb950" };
 
 function renderBoard(){
   const tiles = META.map(m=>{
@@ -1133,7 +1149,10 @@ function renderBoard(){
     }else{
       num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
     }
-    let cls = prob ? "bad" : ((s.ok && s.card_total>0 && s.card_idle===0) ? "full" : "ok");
+    const st = serverState(s);
+    let cls = (st==="bad" || st==="prob") ? "bad"
+            : st==="full" ? "full"
+            : st==="partial" ? "partial" : "ok";
     // 本机 NPU 进程里命中「我的」关键词的容器名（去重；非容器归属不计入）
     const NON_CONT = ["未解析","宿主机进程","K8s Pod","容器(未在列表中)"];
     const myProcs = s.ok ? s.npu_procs.filter(p=>isMine(p.container)||isMine(p.name)) : [];
@@ -1260,6 +1279,7 @@ function renderServer(s){
   if(st==="bad") dot = `<span class="dot off"></span>`;
   else if(st==="prob") dot = `<span class="dot warn"></span>`;
   else if(st==="full") dot = `<span class="dot full"></span>`;
+  else if(st==="partial") dot = `<span class="dot partial"></span>`;
   else dot = `<span class="dot on"></span>`;
   let body;
   if(!s.ok){
@@ -1371,7 +1391,8 @@ function renderTOC(){
     const lbl = (m.label && m.label !== m.ip) ? m.label : "";
     const note = st==="bad" ? ("✗ " + (s.error || "连接失败"))
                : st==="prob" ? ("⚠ " + s.problem)
-               : st==="full" ? "空闲卡 0（全部被占用）" : "";
+               : st==="full" ? "空闲卡 0（全部被占用）"
+               : st==="partial" ? ("空闲卡 " + (s.card_idle||0) + "/" + s.card_total) : "";
     const title = (m.label || m.ip) + (note ? "　" + note : "");
     return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(title)}">
       <span class="dot" style="background:${c}"></span>
@@ -1819,6 +1840,36 @@ document.addEventListener("drop", async e=>{
     showToast(j.ok ? "顺序已保存" : (j.message||"保存失败"));
   }catch(e){ showToast("保存失败：" + e.message); }
 });
+
+// 按 IP 段一键整理：各 octet 按数字比较（9 < 17，避免字符串排序把 17 排到 9 前面），
+// 同网段自然聚拢；非 IPv4 的主机名条目排在 IP 之后、按名称排
+function ipSortKey(ip){
+  const p = String(ip).split(".");
+  if(p.length===4 && p.every(x=>/^\d+$/.test(x))) return [0].concat(p.map(Number));
+  return [1, String(ip)];
+}
+function cmpIp(a, b){
+  const ka = ipSortKey(a), kb = ipSortKey(b);
+  for(let i=0;i<Math.max(ka.length,kb.length);i++){
+    const x = ka[i], y = kb[i];
+    if(x === undefined) return -1;
+    if(y === undefined) return 1;
+    if(x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+async function sortByIp(){
+  const order = META.map(m=>m.ip).sort(cmpIp);
+  if(order.every((ip,i)=>ip===META[i].ip)){ showToast("已经是按 IP 顺序了"); return; }
+  META = order.map(ip => META.find(m=>m.ip===ip));
+  renderAll();
+  try{
+    const r = await fetch("/api/devices",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"reorder", order: META.map(m=>m.ip)})});
+    const j = await r.json();
+    showToast(j.ok ? "已按 IP 段整理并保存" : (j.message||"保存失败"));
+  }catch(e){ showToast("保存失败：" + e.message); }
+}
 
 // 初始化：从服务端恢复持久化设置（自动刷新间隔，重启保留）并首次检查
 (async function(){
