@@ -1451,6 +1451,18 @@ window.addEventListener("scroll", ()=>{
 
 function renderAll(){
   const savedY = window.scrollY;   // 渲染会整体替换 DOM：先记住滚动位置
+  // 记住展开的 <details>（运行中/已退出容器等）：按 机器IP+小节名 记录，重绘后恢复
+  // （摘要里的「（N）」数量会变，剥掉后作稳定 key）
+  const dKey = d => {
+    const card = d.closest(".card");
+    const sum = d.querySelector("summary");
+    return (card && card.id && sum) ? card.id.slice(4) + "|" + sum.textContent.replace(/[（(].*/, "").trim() : null;
+  };
+  const openDetails = {};
+  document.querySelectorAll("#wrap details[open]").forEach(d=>{
+    const k = dKey(d);
+    if(k) openDetails[k] = true;
+  });
   // 锚点：当前正在看的机器卡片（在视口内才锚定）
   const aEl = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
   const aTop = aEl ? aEl.getBoundingClientRect().top : null;
@@ -1458,6 +1470,10 @@ function renderAll(){
   document.getElementById("wrap").innerHTML =
     renderBoard() +
     META.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
+  // 恢复重绘前展开的小节（否则每次自动刷新都会把展开的容器列表缩回去）
+  document.querySelectorAll("#wrap details").forEach(d=>{
+    if(openDetails[dKey(d)]) d.open = true;
+  });
   summary();
   renderTOC();
   requestAnimationFrame(()=>{
