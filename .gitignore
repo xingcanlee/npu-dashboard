@@ -1,6 +1,9 @@
 # 本地运行时产物 / 个人数据（不要提交、不要分发）
 devices.json
+devices.json.bak*
+devices.json.*.bak
 npu_dashboard_devices.json
+*.local.json
 
 # 本机勘察输出（含机器信息）
 recon_*.txt
