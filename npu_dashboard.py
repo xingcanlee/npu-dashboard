@@ -897,24 +897,24 @@ PAGE = r"""<!DOCTYPE html>
   .board{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:18px}
   @media(max-width:1200px){.board{grid-template-columns:repeat(3,1fr)}}
   @media(max-width:640px){.board{grid-template-columns:repeat(2,1fr)}}
-  /* 分组：每组一个折叠块，标题行常驻；折叠后整组只剩一行 */
-  .grp{margin:0 0 14px;border:1px solid var(--line);border-radius:12px;
-       background:rgba(255,255,255,.015);overflow:hidden;scroll-margin-top:96px}
-  .grp > summary{display:flex;align-items:center;gap:10px;padding:10px 12px;
-                 cursor:pointer;list-style:none;user-select:none;margin:0;
-                 background:linear-gradient(90deg,rgba(88,166,255,.10),rgba(88,166,255,0) 65%)}
-  .grp > summary::-webkit-details-marker{display:none}
-  .grp > summary::before{content:"\25B8";color:var(--acc);font-size:12px;flex:none;width:12px}
-  .grp[open] > summary::before{content:"\25BE"}
-  .grp > summary:hover{background:linear-gradient(90deg,rgba(88,166,255,.18),rgba(88,166,255,.02) 65%)}
-  .grp[open] > summary{border-bottom:1px solid var(--line)}
-  .grp-name{font-weight:700;font-size:14px;letter-spacing:.2px}
-  .grp-meta{font-size:11.5px;color:var(--dim)}
-  .grp-meta b.bad{color:var(--crit)}
-  .grp-auto{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--dim)}
-  .grp-auto select{padding:2px 4px;font-size:11px}
-  .grp-body{padding:10px}
-  .grp .board{margin-bottom:6px}
+  /* 顶部横向分组 tab：默认组 / 探测组 … 切换，右侧是本组刷新间隔 */
+  .tabs{display:flex;align-items:flex-end;gap:10px;margin:0 0 12px;flex-wrap:wrap;
+        border-bottom:1px solid var(--line)}
+  .tabs-list{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:-1px}
+  .tab{display:flex;align-items:center;gap:8px;padding:8px 14px;cursor:pointer;
+       border:1px solid var(--line);border-bottom:none;border-radius:9px 9px 0 0;
+       background:rgba(255,255,255,.02);color:var(--dim);font-size:13px;
+       user-select:none;white-space:nowrap;transition:background .12s,color .12s}
+  .tab:hover{color:var(--fg);background:rgba(255,255,255,.06)}
+  .tab.on{color:var(--fg);background:var(--panel2);border-color:var(--acc);
+          box-shadow:inset 0 2px 0 var(--acc)}
+  .tab .tname{font-weight:700;font-size:14px}
+  .tab .tnum{font-size:11px;color:var(--dim)}
+  .tab .tnum b{color:var(--ok);font-size:12px}
+  .tab .tbad{font-size:11px;color:var(--crit)}
+  .tab-r{display:flex;align-items:center;gap:6px;padding-bottom:8px;margin-left:auto;
+         font-size:11.5px;color:var(--dim)}
+  .tab-r > b{color:var(--fg);font-weight:600}
   .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;
         padding:10px 12px;border-left:3px solid var(--line);min-width:0;
         cursor:grab;user-select:none}
@@ -1082,8 +1082,6 @@ PAGE = r"""<!DOCTYPE html>
     </select>
   </div>
   <button id="btn" onclick="check()">刷新 / 重新检查</button>
-  <button id="grpexp" class="ghost" onclick="setAllGroups(true)" title="展开所有分组">展开全部</button>
-  <button id="grpcoll" class="ghost" onclick="setAllGroups(false)" title="收起所有分组">收起全部</button>
   <button id="ipbtn" class="ghost" onclick="sortByIp()" title="按 IP 段数字顺序重新排列全部机器（同网段自动聚拢），顺序会保存">按 IP 整理</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
   <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
@@ -1140,13 +1138,14 @@ PAGE = r"""<!DOCTYPE html>
       <div class="addrow">
         <input type="text" id="dev-ip" placeholder="IP 或主机名，如 192.0.2.10" style="flex:1.2;min-width:180px">
         <input type="text" id="dev-label" placeholder="备注（可选）" style="flex:1;min-width:140px">
-        <input type="text" id="dev-group" placeholder="分组（可选，默认“默认”）" style="width:170px">
+        <input type="text" id="dev-group" list="grp-names" placeholder="分组（可选，默认“默认”）" style="width:170px">
         <button id="dev-addbtn" onclick="addDevice()">添加并配置公钥</button>
       </div>
       <div id="dev-msg" class="muted" style="margin-bottom:10px"></div>
       <table><thead><tr>
         <th style="width:110px">状态</th><th>IP</th><th>备注</th><th style="width:130px">分组</th><th style="width:150px">操作</th>
       </tr></thead><tbody id="dev-list"></tbody></table>
+      <datalist id="grp-names"></datalist>
     </div>
     <div class="mfoot">
       连接使用公钥认证，导入的逐台账号 / 私钥优先于这里的全局设置（留空默认 root / 自动探测本机 ~/.ssh）。<br>
@@ -1292,15 +1291,19 @@ function tileHtml(m){
     </div>`;
 }
 
-// ---------------- 分组（可折叠 + 每组独立刷新间隔） ----------------
+// ---------------- 分组（顶部横向 tab 切换 + 每组独立刷新间隔） ----------------
 const GRP_DEFAULT = "默认";
 const AUTO_OPTIONS = [[0,"关闭"],[15,"15s"],[20,"20s"],[30,"30s"],[60,"60s"],[300,"5min"]];
 let GROUP_INTERVALS = {};                       // 组名 -> 秒（未配置则跟随顶部自动刷新）
-const GRP_OPEN = (()=>{                          // 折叠状态持久化在浏览器本地
-  try{ return JSON.parse(localStorage.getItem("npu.grpOpen")||"{}") || {}; }catch(_){ return {}; }
+const grpLast = {};                             // 组名 -> 上次开始检查的时间戳
+const grpBusy = {};                             // 组名 -> 是否正在检查
+let TAB = (()=>{                                 // 当前选中的分组（?tab= 优先，其次浏览器本地）
+  try{
+    const q = new URLSearchParams(location.search).get("tab");
+    if(q) return q;
+    return localStorage.getItem("npu.tab") || "";
+  }catch(_){ return ""; }
 })();
-const grpLast = {};                              // 组名 -> 上次开始检查的时间戳
-const grpBusy = {};                              // 组名 -> 是否正在检查
 
 function groupOf(m){ return (m && m.group ? String(m.group).trim() : "") || GRP_DEFAULT; }
 function groupList(){
@@ -1312,15 +1315,16 @@ function groupList(){
   });
   return [...map.entries()].map(([name, items])=>({name, items}));
 }
-function grpOpen(name){ return GRP_OPEN[name] === true; }   // 默认全部收起，点标题展开
-// 展开 / 收起全部分组（顶部按钮）
-function setAllGroups(open){
-  groupList().forEach(g=>setGrpOpen(g.name, open));
-  renderAll();
+// 当前 tab：记住的那组没了就退回第一组
+function activeGroupName(){
+  const names = groupList().map(g=>g.name);
+  return names.includes(TAB) ? TAB : (names[0] || GRP_DEFAULT);
 }
-function setGrpOpen(name, open){
-  GRP_OPEN[name] = !!open;
-  try{ localStorage.setItem("npu.grpOpen", JSON.stringify(GRP_OPEN)); }catch(_){}
+function setTab(name){
+  TAB = name;
+  try{ localStorage.setItem("npu.tab", name); }catch(_){}
+  renderAll();
+  maybeCheckGroup(name);        // 切到没数据 / 已过期的组，顺手刷一次
 }
 function groupAutoSecs(name){
   const v = GROUP_INTERVALS[name];
@@ -1328,7 +1332,7 @@ function groupAutoSecs(name){
   const el = document.getElementById("auto");
   return el ? (parseInt(el.value,10) || 0) : 0;
 }
-function grpHead(g){
+function grpStat(g){
   let idle=0, total=0, bad=0, pend=0;
   g.items.forEach(m=>{
     const s = STATE[m.ip];
@@ -1336,31 +1340,42 @@ function grpHead(g){
     if(!s.ok){ bad++; return; }
     idle += s.card_idle||0; total += s.card_total||0;
   });
-  const cur = groupAutoSecs(g.name);
+  return {idle, total, bad, pend};
+}
+// 顶部横向 tab：每组的台数 / 空闲卡一眼可见，右边是本组自己的刷新间隔
+function renderTabs(){
+  const gs = groupList();
+  if(!gs.length) return "";
+  const cur = activeGroupName();
+  const tabs = gs.map(g=>{
+    const st = grpStat(g);
+    return `<div class="tab${g.name===cur?" on":""}" onclick="setTab('${esc(g.name)}')"
+        title="切换到「${esc(g.name)}」分组：${g.items.length} 台，空闲 ${st.idle}/${st.total}">
+      <span class="tname">${esc(g.name)}</span>
+      <span class="tnum">${g.items.length} 台</span>
+      <span class="tnum">空闲 <b>${st.idle}</b>/${st.total}</span>
+      ${st.bad?`<span class="tbad">${st.bad} 不通</span>`:""}
+      ${st.pend?`<span class="tnum">${st.pend} 检查中</span>`:""}
+    </div>`;
+  }).join("");
+  const secs = groupAutoSecs(cur);
   const opts = AUTO_OPTIONS.map(([v,t])=>
-    `<option value="${v}"${v===cur?" selected":""}>${t}</option>`).join("");
-  return `<span class="grp-name mono">${esc(g.name)}</span>
-    <span class="grp-meta">${g.items.length} 台 · 空闲 ${idle}/${total}` +
-    (bad?` · <b class="bad">${bad} 不通</b>`:"") + (pend?` · ${pend} 检查中`:"") + `</span>
-    <span class="spacer"></span>
-    <span class="grp-auto" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()"
-          title="本组自动刷新间隔（本组没有单独设置时跟随顶部的自动刷新）">刷新
-      <select data-g="${esc(g.name)}" onchange="setGroupInterval(this.dataset.g, this.value)">${opts}</select>
-    </span>`;
-}
-// 一个分组 = 折叠块：磁贴 + 该组的详情卡片都在里面
-function renderGroup(g){
-  const body = g.items.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
-  return `<details class="grp" data-group="${esc(g.name)}"${grpOpen(g.name)?" open":""}>
-    <summary>${grpHead(g)}</summary>
-    <div class="grp-body">
-      <div class="board">${g.items.map(tileHtml).join("")}</div>
-      ${body}
+    `<option value="${v}"${v===secs?" selected":""}>${t}</option>`).join("");
+  return `<div class="tabs">
+    <div class="tabs-list">${tabs}</div>
+    <div class="tab-r" title="「${esc(cur)}」组的自动刷新间隔（自己的设置优先，没设置就跟随顶部）">
+      本组刷新
+      <select data-g="${esc(cur)}" onchange="setGroupInterval(this.dataset.g, this.value)">${opts}</select>
     </div>
-  </details>`;
+  </div>`;
 }
+// 只渲染当前 tab 那组的磁贴 + 详情卡片
 function renderBoard(){
-  return `<div class="grps">${groupList().map(renderGroup).join("")}</div>`;
+  const name = activeGroupName();
+  const g = groupList().find(x=>x.name===name);
+  if(!g) return `<div class="card"><div class="cbody muted">还没有设备，点右上角「设备管理」添加。</div></div>`;
+  const body = g.items.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
+  return `<div class="board">${g.items.map(tileHtml).join("")}</div>${body}`;
 }
 
 function ownerBadge(kind, owner){
@@ -1520,7 +1535,9 @@ let META = [];
 
 function summary(){
   let on=0,idleCards=0,busyCards=0,crit=0,cont=0,proc=0,mine=0,pending=0,bad=0;
-  META.forEach(m=>{
+  // 顶部汇总只统计当前 tab 这组
+  const items = (groupList().find(g=>g.name===activeGroupName())||{items:[]}).items;
+  items.forEach(m=>{
     const s=STATE[m.ip];
     if(!s){pending++;return;}
     if(!s.ok){bad++;return;}
@@ -1584,25 +1601,14 @@ function renderTOC(){
            :`<span class="ti-label mono">${esc(m.ip)}</span>`}
     </div>`;
   };
-  // 按页面上同样的分组顺序排列，组名行可点（跳到该组并展开）
-  list.innerHTML = groupList().map(g=>
-    `<div class="toc-grp" onclick="tocJumpGroup('${esc(g.name)}')" title="跳到「${esc(g.name)}」分组">${esc(g.name)}<span class="cnt">${g.items.length}</span></div>`
-    + g.items.map(item).join("")
-  ).join("");
-}
-// 目录里点组名：定位到该分组（折叠的先展开）
-function tocJumpGroup(name){
-  const d = [...document.querySelectorAll("details.grp")].find(x=>x.dataset.group===name);
-  if(!d) return;
-  if(!d.open){ d.open = true; setGrpOpen(name, true); }
-  d.scrollIntoView({block:"start"});
+  // 目录只列当前 tab 这组的机器（切换 tab 后目录跟着换）
+  const g = groupList().find(x=>x.name===activeGroupName());
+  const items = g ? g.items : [];
+  list.innerHTML = items.map(item).join("");
 }
 function tocJump(ip){
   const card = document.getElementById("srv-" + ip);
   if(!card) return;
-  // 目标在折叠的分组里：先展开再跳
-  const grp = card.closest("details.grp");
-  if(grp && !grp.open){ grp.open = true; setGrpOpen(grp.dataset.group, true); }
   tocLockIp = ip; tocLockAt = Date.now();
   // 不用平滑动画：部分内嵌浏览器里 behavior:'smooth' 会整个不动，即时跳转最可靠
   card.scrollIntoView({block:"start"});
@@ -1641,7 +1647,7 @@ function renderAll(){
   const aEl = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
   const aTop = aEl ? aEl.getBoundingClientRect().top : null;
   const anchorTop = (aTop != null && aTop >= 0 && aTop <= window.innerHeight) ? aTop : null;
-  document.getElementById("wrap").innerHTML = renderBoard();
+  document.getElementById("wrap").innerHTML = renderTabs() + renderBoard();
   // 恢复重绘前展开的小节（否则每次自动刷新都会把展开的容器列表缩回去）
   document.querySelectorAll("#wrap details").forEach(d=>{
     if(openDetails[dKey(d)]) d.open = true;
@@ -1688,8 +1694,23 @@ function tickTick(){
   groupList().forEach(g=>{
     const secs = groupAutoSecs(g.name);
     if(secs <= 0 || grpBusy[g.name]) return;
-    if(!grpLast[g.name] || now - grpLast[g.name] >= secs*1000) checkGroup(g.name);
+    // 非当前 tab 第一次见到时先记时间，等它自己的间隔到了再刷（避免开页面就 90 台一起打）
+    if(grpLast[g.name] === undefined){
+      grpLast[g.name] = now;
+      if(g.name !== activeGroupName()) return;
+    }
+    if(now - grpLast[g.name] >= secs*1000) checkGroup(g.name);
   });
+}
+
+// 切到某个 tab 时：没数据或已过期就顺手刷一次
+function maybeCheckGroup(name){
+  const g = groupList().find(x=>x.name===name);
+  if(!g || grpBusy[name]) return;
+  const secs = groupAutoSecs(name);
+  const last = grpLast[name] || 0;
+  const missing = g.items.some(m=>!STATE[m.ip]);
+  if(missing || (secs > 0 && Date.now() - last >= secs*1000)) checkGroup(name);
 }
 
 // 自动刷新：读间隔 -> 持久化到服务端（重启保留）-> 保证调度器在跑
@@ -1808,15 +1829,15 @@ async function check(){
   btn.disabled=true; btn.textContent="检查中…";
   if(!Object.keys(STATE).length){
     document.getElementById("wrap").innerHTML =
-      `<div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>`;
+      `<div class="loading">正在检查「${esc(activeGroupName())}」分组的服务器…（逐台返回，最快的会先显示）</div>`;
   }
   try{
     await refreshMeta();
     renderAll();
-    // 手动刷新：所有分组都过一遍（不受各组间隔限制）
-    const gs = groupList();
-    gs.forEach(g=>{ grpBusy[g.name] = false; });
-    await Promise.all(gs.map(g=>checkGroup(g.name)));
+    // 手动刷新：只重查当前 tab 那组（其它组按各自的间隔自己刷）
+    const name = activeGroupName();
+    grpBusy[name] = false;
+    await checkGroup(name);
   }catch(e){
     document.getElementById("wrap").innerHTML =
       `<div class="card"><div class="cbody err">请求失败：${esc(e)}</div></div>`;
@@ -1860,8 +1881,8 @@ function renderDevices(){
       <td><input class="lbl-in" type="text" value="${esc(d.label||'')}" placeholder="备注（可直接修改）"
           onchange="updateLabel('${esc(d.ip)}', this.value)"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
-      <td><input class="lbl-in" type="text" value="${esc(d.group||'')}" placeholder="默认"
-          title="分组名；同一分组的机器在页面上折叠在一起，可单独设置刷新间隔"
+      <td><input class="lbl-in" type="text" list="grp-names" value="${esc(d.group||'')}" placeholder="默认"
+          title="归属分组：从下拉里选，或直接输入新名字（新组会自动多出一个 tab）"
           onchange="updateGroup('${esc(d.ip)}', this.value)"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
       <td class="ops"><button class="mini ghost" onclick="rekeyDevice('${esc(d.ip)}')"
@@ -1869,6 +1890,14 @@ function renderDevices(){
     </tr>`).join("") : `<tr><td colspan="5" class="muted">暂无设备</td></tr>`;
   document.getElementById("dev-list").innerHTML = rows;
   document.getElementById("dev-pub").textContent = DEV_PUB || "-";
+  // 分组下拉建议：已有的组（含空组名 => 默认）
+  const dl = document.getElementById("grp-names");
+  if(dl){
+    const names = new Set([GRP_DEFAULT]);
+    DEVICES.forEach(d=>{ if(d.group) names.add(d.group); });
+    Object.keys(GROUP_INTERVALS).forEach(n=>names.add(n));
+    dl.innerHTML = [...names].map(n=>`<option value="${esc(n)}"></option>`).join("");
+  }
 }
 
 async function postDevice(body){
@@ -2178,13 +2207,6 @@ async function sortByIp(){
 (async function(){
   const sel = document.getElementById("auto");
   sel.addEventListener("change", ()=>scheduleAuto(true));
-  // 分组折叠：用户点开 / 收起后记住，重绘（自动刷新）后保持原状
-  document.getElementById("wrap").addEventListener("toggle", e=>{
-    const d = e.target;
-    if(d && d.tagName === "DETAILS" && d.classList.contains("grp")){
-      setGrpOpen(d.dataset.group, d.open);
-    }
-  }, true);
   // 弹窗：点击遮罩或按 Esc 关闭
   const ov = document.getElementById("dev-overlay");
   ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
