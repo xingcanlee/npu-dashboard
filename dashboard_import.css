@@ -1,0 +1,83 @@
+/* Import UI only; original dashboard styles stay unchanged. */
+#npu-import-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 32px 16px;
+  overflow: auto;
+  background: rgba(1, 4, 9, .8);
+}
+#npu-import-overlay[hidden],
+#npu-import-overlay [hidden] { display: none !important; }
+#npu-import-overlay .npu-import-dialog {
+  width: 100%;
+  max-width: 880px;
+  color: var(--fg, #e6edf3);
+  background: var(--panel, #161b22);
+  border: 1px solid var(--line, #2a3140);
+  border-radius: 12px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, .55);
+}
+#npu-import-overlay .npu-import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+#npu-import-overlay h2 { margin: 0; font-size: 15px; }
+#npu-import-overlay h3 { margin: 18px 0 8px; font-size: 13px; color: var(--acc); }
+#npu-import-overlay .npu-import-body { padding: 16px 18px; }
+#npu-import-overlay .npu-import-intro { margin: 0 0 16px; color: var(--dim); }
+#npu-import-overlay .npu-import-intro strong { color: var(--fg); font-weight: 600; }
+#npu-import-overlay .npu-import-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+#npu-import-overlay .npu-import-field input {
+  min-width: 0;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel2);
+  color: var(--fg);
+  font: inherit;
+}
+#npu-import-overlay .npu-import-field input:focus-visible,
+#npu-import-overlay button:focus-visible,
+#npu-import-overlay summary:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+#npu-import-overlay .npu-import-field input:disabled { opacity: .6; }
+#npu-import-overlay input[type="file"]::file-selector-button {
+  padding: 5px 9px;
+  margin-right: 10px;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  cursor: pointer;
+}
+#npu-import-overlay .npu-import-options { display: grid; grid-template-columns: 1fr 150px; gap: 12px; margin-top: 14px; }
+#npu-import-overlay .npu-import-advanced { margin-top: 12px; }
+#npu-import-overlay .npu-import-advanced summary { padding: 4px 0; font-size: 12px; }
+#npu-import-overlay .npu-import-advanced .npu-import-field { margin-top: 8px; }
+#npu-import-overlay .npu-import-check { display: flex; align-items: center; gap: 7px; margin-top: 12px; cursor: pointer; }
+#npu-import-overlay .npu-import-check input { accent-color: var(--acc); margin: 0; }
+#npu-import-overlay .npu-import-note { margin: 14px 0; color: var(--dim); font-size: 12px; line-height: 1.7; }
+#npu-import-overlay .npu-import-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+#npu-import-overlay .npu-import-hint { color: var(--dim); font-size: 11px; margin: 0 0 8px; }
+#npu-import-overlay .npu-import-file .npu-import-hint { margin: 0; }
+#npu-import-overlay .npu-import-message { min-height: 21px; color: var(--dim); margin: 14px 0 0; overflow-wrap: anywhere; }
+#npu-import-overlay .npu-import-message.is-error { color: var(--crit); }
+#npu-import-overlay .npu-import-table-wrap { max-height: 290px; overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+#npu-import-overlay table { min-width: 560px; table-layout: auto; }
+#npu-import-overlay th { position: sticky; top: 0; z-index: 1; }
+#npu-import-overlay td { max-width: 320px; overflow-wrap: anywhere; }
+#npu-import-overlay progress { display: block; width: 100%; height: 9px; margin: 10px 0; accent-color: var(--acc); }
+#npu-import-overlay .npu-import-foot { padding: 12px 18px; border-top: 1px solid var(--line); color: var(--dim); font-size: 11px; line-height: 1.7; }
+@media (max-width: 560px) {
+  #npu-import-overlay { padding: 12px 8px; }
+  #npu-import-overlay .npu-import-options { grid-template-columns: 1fr; }
+  #npu-import-overlay .npu-import-body { padding: 14px; }
+}

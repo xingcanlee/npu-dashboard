@@ -12,6 +12,7 @@ recon_*.txt
 __pycache__/
 *.pyc
 *.pyo
+.venv-import/
 
 # 编辑器 / 系统
 .vscode/
