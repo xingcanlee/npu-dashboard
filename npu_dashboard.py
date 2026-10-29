@@ -101,6 +101,7 @@ def load_devices():
         device = {
             "ip": ip,
             "label": str(d.get("label", "")).strip(),
+            "group": str(d.get("group", "")).strip()[:GROUP_NAME_MAX],
             "enabled": bool(d.get("enabled", True)),
         }
         # 导入工具写入逐台登录配置；保留这些字段，避免页面修改备注等操作丢失。
@@ -116,11 +117,33 @@ def load_devices():
 AUTO_CHOICES = (0, 15, 20, 30, 60, 300)
 # mine_key：我的关键词（可多个，逗号/空格分隔），标记「我的」容器/进程；ssh_user / ssh_key 可在页面「设备管理」里覆盖
 SETTINGS_DEFAULT = {"auto_refresh": 20, "mine_key": "",
-                    "ssh_user": DEFAULT_SSH_USER, "ssh_key": ""}
+                    "ssh_user": DEFAULT_SSH_USER, "ssh_key": "",
+                    "group_intervals": {}}
 # 我的关键词（用于标记「我的」容器/进程，可填多个，用逗号/空格分隔）最大长度
 MINE_KEY_MAX = 256
 SSH_USER_MAX = 64
 SSH_KEY_MAX = 512
+# 分组名最大长度；分组独立刷新间隔最多保存这么多组
+GROUP_NAME_MAX = 32
+GROUP_MAX = 40
+
+
+def clean_group_intervals(raw):
+    """校验「分组 -> 刷新间隔（秒）」映射；非法项丢弃。"""
+    out = {}
+    if not isinstance(raw, dict):
+        return out
+    for k, v in list(raw.items())[:GROUP_MAX]:
+        name = str(k).strip()[:GROUP_NAME_MAX]
+        if not name:
+            continue
+        try:
+            iv = int(v)
+        except (TypeError, ValueError):
+            continue
+        if iv in AUTO_CHOICES:
+            out[name] = iv
+    return out
 
 
 def load_settings():
@@ -142,6 +165,12 @@ def load_settings():
     sk = str(raw.get("ssh_key", out["ssh_key"]) or "").strip()
     if len(sk) <= SSH_KEY_MAX:
         out["ssh_key"] = sk
+    # 分组刷新间隔：没配置时不出现在 settings 里（保持旧清单文件的形状）
+    gi = clean_group_intervals(raw.get("group_intervals"))
+    if gi:
+        out["group_intervals"] = gi
+    else:
+        out.pop("group_intervals", None)
     return out
 
 
@@ -868,6 +897,23 @@ PAGE = r"""<!DOCTYPE html>
   .board{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin-bottom:18px}
   @media(max-width:1200px){.board{grid-template-columns:repeat(3,1fr)}}
   @media(max-width:640px){.board{grid-template-columns:repeat(2,1fr)}}
+  /* 分组：每组一个折叠块，标题行常驻；折叠后整组只剩一行 */
+  .grp{margin:0 0 14px;border:1px solid var(--line);border-radius:12px;
+       background:rgba(255,255,255,.015);overflow:hidden}
+  .grp > summary{display:flex;align-items:center;gap:10px;padding:9px 12px;
+                 cursor:pointer;list-style:none;user-select:none;margin:0}
+  .grp > summary::-webkit-details-marker{display:none}
+  .grp > summary::before{content:"\25B8";color:var(--dim);font-size:11px;flex:none}
+  .grp[open] > summary::before{content:"\25BE"}
+  .grp > summary:hover{background:rgba(255,255,255,.03)}
+  .grp[open] > summary{border-bottom:1px solid var(--line)}
+  .grp-name{font-weight:700;font-size:13px}
+  .grp-meta{font-size:11.5px;color:var(--dim)}
+  .grp-meta b.bad{color:var(--crit)}
+  .grp-auto{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--dim)}
+  .grp-auto select{padding:2px 4px;font-size:11px}
+  .grp-body{padding:10px}
+  .grp .board{margin-bottom:6px}
   .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;
         padding:10px 12px;border-left:3px solid var(--line);min-width:0;
         cursor:grab;user-select:none}
@@ -1072,11 +1118,12 @@ PAGE = r"""<!DOCTYPE html>
       <div class="addrow">
         <input type="text" id="dev-ip" placeholder="IP 或主机名，如 192.0.2.10" style="flex:1.2;min-width:180px">
         <input type="text" id="dev-label" placeholder="备注（可选）" style="flex:1;min-width:140px">
+        <input type="text" id="dev-group" placeholder="分组（可选，默认“默认”）" style="width:170px">
         <button id="dev-addbtn" onclick="addDevice()">添加并配置公钥</button>
       </div>
       <div id="dev-msg" class="muted" style="margin-bottom:10px"></div>
       <table><thead><tr>
-        <th style="width:120px">状态</th><th>IP</th><th>备注</th><th style="width:150px">操作</th>
+        <th style="width:110px">状态</th><th>IP</th><th>备注</th><th style="width:130px">分组</th><th style="width:150px">操作</th>
       </tr></thead><tbody id="dev-list"></tbody></table>
     </div>
     <div class="mfoot">
@@ -1156,8 +1203,7 @@ function serverState(s){
 const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
                       full:"#a371f7", partial:"#2dd4bf", ok:"#3fb950" };
 
-function renderBoard(){
-  const tiles = META.map(m=>{
+function tileHtml(m){
     const s = STATE[m.ip];
     if(!s){
       const lb0 = m.label && m.label !== m.ip ? `<div class="t-lbl">${esc(m.label)}</div>` : "";
@@ -1222,8 +1268,72 @@ function renderBoard(){
       ${mineLine}
       ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
     </div>`;
-  }).join("");
-  return `<div class="board">${tiles}</div>`;
+}
+
+// ---------------- 分组（可折叠 + 每组独立刷新间隔） ----------------
+const GRP_DEFAULT = "默认";
+const AUTO_OPTIONS = [[0,"关闭"],[15,"15s"],[20,"20s"],[30,"30s"],[60,"60s"],[300,"5min"]];
+let GROUP_INTERVALS = {};                       // 组名 -> 秒（未配置则跟随顶部自动刷新）
+const GRP_OPEN = (()=>{                          // 折叠状态持久化在浏览器本地
+  try{ return JSON.parse(localStorage.getItem("npu.grpOpen")||"{}") || {}; }catch(_){ return {}; }
+})();
+const grpLast = {};                              // 组名 -> 上次开始检查的时间戳
+const grpBusy = {};                              // 组名 -> 是否正在检查
+
+function groupOf(m){ return (m && m.group ? String(m.group).trim() : "") || GRP_DEFAULT; }
+function groupList(){
+  const map = new Map();
+  META.forEach(m=>{
+    const g = groupOf(m);
+    if(!map.has(g)) map.set(g, []);
+    map.get(g).push(m);
+  });
+  return [...map.entries()].map(([name, items])=>({name, items}));
+}
+function grpOpen(name){ return GRP_OPEN[name] !== false; }   // 默认展开
+function setGrpOpen(name, open){
+  GRP_OPEN[name] = !!open;
+  try{ localStorage.setItem("npu.grpOpen", JSON.stringify(GRP_OPEN)); }catch(_){}
+}
+function groupAutoSecs(name){
+  const v = GROUP_INTERVALS[name];
+  if(v !== undefined && v !== null) return parseInt(v,10) || 0;
+  const el = document.getElementById("auto");
+  return el ? (parseInt(el.value,10) || 0) : 0;
+}
+function grpHead(g){
+  let idle=0, total=0, bad=0, pend=0;
+  g.items.forEach(m=>{
+    const s = STATE[m.ip];
+    if(!s){ pend++; return; }
+    if(!s.ok){ bad++; return; }
+    idle += s.card_idle||0; total += s.card_total||0;
+  });
+  const cur = groupAutoSecs(g.name);
+  const opts = AUTO_OPTIONS.map(([v,t])=>
+    `<option value="${v}"${v===cur?" selected":""}>${t}</option>`).join("");
+  return `<span class="grp-name mono">${esc(g.name)}</span>
+    <span class="grp-meta">${g.items.length} 台 · 空闲 ${idle}/${total}` +
+    (bad?` · <b class="bad">${bad} 不通</b>`:"") + (pend?` · ${pend} 检查中`:"") + `</span>
+    <span class="spacer"></span>
+    <span class="grp-auto" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()"
+          title="本组自动刷新间隔（本组没有单独设置时跟随顶部的自动刷新）">刷新
+      <select data-g="${esc(g.name)}" onchange="setGroupInterval(this.dataset.g, this.value)">${opts}</select>
+    </span>`;
+}
+// 一个分组 = 折叠块：磁贴 + 该组的详情卡片都在里面
+function renderGroup(g){
+  const body = g.items.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
+  return `<details class="grp" data-group="${esc(g.name)}"${grpOpen(g.name)?" open":""}>
+    <summary>${grpHead(g)}</summary>
+    <div class="grp-body">
+      <div class="board">${g.items.map(tileHtml).join("")}</div>
+      ${body}
+    </div>
+  </details>`;
+}
+function renderBoard(){
+  return `<div class="grps">${groupList().map(renderGroup).join("")}</div>`;
 }
 
 function ownerBadge(kind, owner){
@@ -1451,6 +1561,9 @@ function renderTOC(){
 function tocJump(ip){
   const card = document.getElementById("srv-" + ip);
   if(!card) return;
+  // 目标在折叠的分组里：先展开再跳
+  const grp = card.closest("details.grp");
+  if(grp && !grp.open){ grp.open = true; setGrpOpen(grp.dataset.group, true); }
   tocLockIp = ip; tocLockAt = Date.now();
   // 不用平滑动画：部分内嵌浏览器里 behavior:'smooth' 会整个不动，即时跳转最可靠
   card.scrollIntoView({block:"start"});
@@ -1489,9 +1602,7 @@ function renderAll(){
   const aEl = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
   const aTop = aEl ? aEl.getBoundingClientRect().top : null;
   const anchorTop = (aTop != null && aTop >= 0 && aTop <= window.innerHeight) ? aTop : null;
-  document.getElementById("wrap").innerHTML =
-    renderBoard() +
-    META.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
+  document.getElementById("wrap").innerHTML = renderBoard();
   // 恢复重绘前展开的小节（否则每次自动刷新都会把展开的容器列表缩回去）
   document.querySelectorAll("#wrap details").forEach(d=>{
     if(openDetails[dKey(d)]) d.open = true;
@@ -1518,16 +1629,35 @@ function renderAll(){
 
 let running = false;
 let pendingRecheck = false;
-let autoTimer = null;
+let tickTimer = null;
 
-// 自动刷新：读间隔 -> 持久化到服务端（重启保留）-> 重置定时器
+// 重绘节流：92 台机器逐台返回时，避免每台都整体重绘一次
+let renderTimer = null;
+function renderSoon(){
+  if(renderTimer) return;
+  renderTimer = setTimeout(()=>{ renderTimer = null; renderAll(); }, 150);
+}
+
+// 自动刷新：每秒看一眼，哪一组到了自己的间隔就只刷那一组
+function startTicker(){
+  if(tickTimer) clearInterval(tickTimer);
+  tickTimer = setInterval(tickTick, 1000);
+}
+function tickTick(){
+  if(!META.length || running) return;
+  const now = Date.now();
+  groupList().forEach(g=>{
+    const secs = groupAutoSecs(g.name);
+    if(secs <= 0 || grpBusy[g.name]) return;
+    if(!grpLast[g.name] || now - grpLast[g.name] >= secs*1000) checkGroup(g.name);
+  });
+}
+
+// 自动刷新：读间隔 -> 持久化到服务端（重启保留）-> 保证调度器在跑
 async function scheduleAuto(persist){
   const sel = document.getElementById("auto");
   const secs = parseInt(sel.value, 10) || 0;
-  if(autoTimer){ clearInterval(autoTimer); autoTimer = null; }
-  if(secs > 0){
-    autoTimer = setInterval(()=>{ if(!running) check(); }, secs*1000);
-  }
+  startTicker();
   if(persist){
     try{
       const r = await fetch("/api/devices",{method:"POST",
@@ -1538,6 +1668,65 @@ async function scheduleAuto(persist){
     }catch(e){ showToast("保存失败：" + e.message); }
   }
   return secs;
+}
+
+// 并发上限：组内机器逐批检查，避免 50+ 台同时 SSH 把本机压住
+async function poolMap(items, limit, fn){
+  let idx = 0;
+  const n = Math.min(limit || 6, items.length);
+  await Promise.all(Array.from({length: n}, async ()=>{
+    while(idx < items.length){
+      const it = items[idx++];
+      await fn(it);
+    }
+  }));
+}
+
+// 单组刷新：只请求本组的机器，返回结果后合并重绘
+async function checkGroup(name){
+  if(grpBusy[name]) return;
+  const g = groupList().find(x=>x.name===name);
+  if(!g) return;
+  grpBusy[name] = true;
+  grpLast[name] = Date.now();
+  try{
+    await poolMap(g.items, 6, async m=>{
+      try{
+        const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
+        const d = await r.json();
+        STATE[m.ip] = d.server;
+        const t = document.getElementById("s-time");
+        if(t) t.textContent = d.checked_at;
+      }catch(e){
+        STATE[m.ip] = {ok:false, ip:m.ip, label:m.label, error:String(e),
+          chips:[], npu_procs:[], containers_running:[], containers_exited:[],
+          hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
+          card_total:0, card_idle:0, card_busy:0, duration_ms:0};
+      }
+      renderSoon();
+    });
+  } finally {
+    grpBusy[name] = false;
+  }
+  renderSoon();
+}
+
+// 修改某一组的独立刷新间隔（持久化到 settings.group_intervals）
+async function setGroupInterval(name, val){
+  const secs = parseInt(val, 10) || 0;
+  GROUP_INTERVALS[name] = secs;
+  grpLast[name] = Date.now();
+  try{
+    const sel = document.getElementById("auto");
+    const r = await fetch("/api/devices",{method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({action:"settings",
+        auto_refresh: parseInt(sel.value,10)||0,
+        group_intervals: GROUP_INTERVALS})});
+    const j = await r.json();
+    showToast(j.ok ? `「${name}」刷新间隔已保存` : (j.message||"保存失败"));
+  }catch(e){ showToast("保存失败：" + e.message); }
+  renderSoon();
 }
 
 // 应用服务端持久化的自动刷新设置（不触发保存）
@@ -1551,6 +1740,8 @@ function applyAutoSetting(secs){
 function applySettings(st){
   if(!st) return;
   applyAutoSetting(st.auto_refresh);
+  GROUP_INTERVALS = (st.group_intervals && typeof st.group_intervals === "object")
+    ? st.group_intervals : {};
   if(typeof st.mine_key === "string"){
     MINE_KEYS = parseMineKeys(st.mine_key);
     const el = document.getElementById("mine");
@@ -1583,20 +1774,10 @@ async function check(){
   try{
     await refreshMeta();
     renderAll();
-    await Promise.all(META.map(async m=>{
-      try{
-        const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
-        const d = await r.json();
-        STATE[m.ip]=d.server;
-        document.getElementById("s-time").textContent = d.checked_at;
-      }catch(e){
-        STATE[m.ip]={ok:false, ip:m.ip, label:m.label, error:String(e),
-          chips:[], npu_procs:[], containers_running:[], containers_exited:[],
-          hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
-          card_total:0, card_idle:0, card_busy:0, duration_ms:0};
-      }
-      renderAll();
-    }));
+    // 手动刷新：所有分组都过一遍（不受各组间隔限制）
+    const gs = groupList();
+    gs.forEach(g=>{ grpBusy[g.name] = false; });
+    await Promise.all(gs.map(g=>checkGroup(g.name)));
   }catch(e){
     document.getElementById("wrap").innerHTML =
       `<div class="card"><div class="cbody err">请求失败：${esc(e)}</div></div>`;
@@ -1640,9 +1821,13 @@ function renderDevices(){
       <td><input class="lbl-in" type="text" value="${esc(d.label||'')}" placeholder="备注（可直接修改）"
           onchange="updateLabel('${esc(d.ip)}', this.value)"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
+      <td><input class="lbl-in" type="text" value="${esc(d.group||'')}" placeholder="默认"
+          title="分组名；同一分组的机器在页面上折叠在一起，可单独设置刷新间隔"
+          onchange="updateGroup('${esc(d.ip)}', this.value)"
+          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
       <td class="ops"><button class="mini ghost" onclick="rekeyDevice('${esc(d.ip)}')"
             title="重新弹出 cmd 窗口，输入该机登录密码以重新写入公钥">修改密码</button><button class="mini ghost" onclick="removeDevice('${esc(d.ip)}')">删除</button></td>
-    </tr>`).join("") : `<tr><td colspan="4" class="muted">暂无设备</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="5" class="muted">暂无设备</td></tr>`;
   document.getElementById("dev-list").innerHTML = rows;
   document.getElementById("dev-pub").textContent = DEV_PUB || "-";
 }
@@ -1656,17 +1841,19 @@ async function postDevice(body){
 async function addDevice(){
   const ip = document.getElementById("dev-ip").value.trim();
   const label = document.getElementById("dev-label").value.trim();
+  const group = (document.getElementById("dev-group")||{}).value?.trim() || "";
   const msg = document.getElementById("dev-msg");
   if(!ip){ msg.textContent = "请输入 IP 或主机名"; return; }
   const b = document.getElementById("dev-addbtn");
   b.disabled=true; b.textContent="添加中…";
   try{
-    const r = await postDevice({action:"add", ip, label});
+    const r = await postDevice({action:"add", ip, label, group});
     DEVICES = r.devices || DEVICES;
     renderDevices();
     if(r.ok){
       document.getElementById("dev-ip").value="";
       document.getElementById("dev-label").value="";
+      if(document.getElementById("dev-group")) document.getElementById("dev-group").value="";
       msg.textContent = "已加入清单，并已尝试弹出 cmd 窗口安装公钥。"
         + (r.bat? ` 若未弹出，可手动运行：${r.bat}` : "");
       showToast("已加入清单并保存");
@@ -1707,6 +1894,20 @@ async function updateLabel(ip, label){
     renderDevices();
     renderAll();
     showToast("备注已保存");
+  }catch(e){ showToast("保存失败：" + e.message); }
+}
+
+// 修改设备分组（持久化；页面立即按新分组重排）
+async function updateGroup(ip, group){
+  try{
+    const r = await postDevice({action:"update", ip, group});
+    if(!r.ok){ showToast(r.message||"保存失败"); return; }
+    DEVICES = r.devices || DEVICES;
+    const m = META.find(x=>x.ip===ip); if(m) m.group = group;
+    renderDevices();
+    await refreshMeta();
+    renderAll();
+    showToast(group ? ("已移到分组「"+group+"」") : "已移回默认分组");
   }catch(e){ showToast("保存失败：" + e.message); }
 }
 
@@ -1938,6 +2139,13 @@ async function sortByIp(){
 (async function(){
   const sel = document.getElementById("auto");
   sel.addEventListener("change", ()=>scheduleAuto(true));
+  // 分组折叠：用户点开 / 收起后记住，重绘（自动刷新）后保持原状
+  document.getElementById("wrap").addEventListener("toggle", e=>{
+    const d = e.target;
+    if(d && d.tagName === "DETAILS" && d.classList.contains("grp")){
+      setGrpOpen(d.dataset.group, d.open);
+    }
+  }, true);
   // 弹窗：点击遮罩或按 Esc 关闭
   const ov = document.getElementById("dev-overlay");
   ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
@@ -1977,13 +2185,15 @@ AGENT_GUIDE_MD = """# NPU 巡检面板 — Agent 指南
 
 返回 JSON，重点字段：
 
-- `machines[]`：每台机器的 ip / 备注(label) / 主机名 / state / card_idle / card_total /
+- `machines[]`：每台机器的 ip / 备注(label) / 分组(group) / 主机名 / state / card_idle / card_total /
   occupied_by（当前占用 NPU 的进程与容器）
 - `free[]`：全部空闲卡可直接使用的机器 IP —— **优先从这里挑**
 - `partial[]`：还有部分空闲卡
 - `full[]`：全部被占用，不要去抢
 - `unavailable[]`：连不上 / 认证失败，跳过
 - state 取值：ok=全空 partial=有空闲卡 full=无空闲卡 prob=有异常 bad=不可达
+- `group` 只是页面上的折叠分组（按网段划分），不影响可用性判断；
+  不同分组在页面上按各自的间隔刷新，所以同一台机器的 `state` 可能比别的组旧一些
 
 ## 2. 登录机器
 
@@ -2003,7 +2213,7 @@ AGENT_GUIDE_MD = """# NPU 巡检面板 — Agent 指南
 
 ## 4. 其他接口
 
-- `GET /api/servers`        机器清单（ip / 备注）
+- `GET /api/servers`        机器清单（ip / 备注 / 分组）
 - `GET /api/check?ip=<ip>`  单机完整巡检（芯片 / 容器 / 磁盘）
 - `GET /agent.json`         本指南的 JSON 版
 - 人看的页面：http://127.0.0.1:8765/
@@ -2078,6 +2288,7 @@ def agent_status_payload():
         if _AGENT_CACHE["payload"] and now - _AGENT_CACHE["at"] < AGENT_STATUS_TTL:
             return _AGENT_CACHE["payload"]
         devs = enabled_devices()
+        gmap = {d["ip"]: d.get("group", "") for d in devs}
         with ThreadPoolExecutor(max_workers=10) as ex:
             results = list(ex.map(lambda d: check_server(d["ip"], d["label"]), devs))
         machines, groups = [], {"ok": [], "partial": [], "full": [], "prob": [], "bad": []}
@@ -2099,7 +2310,9 @@ def agent_status_payload():
             ssh_cmd = ("ssh -i \"%s\" -o BatchMode=yes %s@%s" % (key, user, s["ip"])
                        if key else "ssh %s@%s" % (user, s["ip"]))
             machines.append({
-                "ip": s["ip"], "label": s.get("label", ""), "hostname": s.get("hostname", ""),
+                "ip": s["ip"], "label": s.get("label", ""),
+                "group": gmap.get(s["ip"], ""),
+                "hostname": s.get("hostname", ""),
                 "state": st, "card_idle": idle, "card_total": total,
                 "problem": s.get("problem", ""),
                 "error": "" if s.get("ok") else (s.get("error") or ""),
@@ -2138,7 +2351,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/api/servers":
             data = json.dumps(
-                {"servers": [{"ip": d["ip"], "label": d["label"]}
+                {"servers": [{"ip": d["ip"], "label": d["label"],
+                              "group": d.get("group", "")}
                              for d in enabled_devices()]},
                 ensure_ascii=False,
             ).encode("utf-8")
@@ -2225,12 +2439,13 @@ class Handler(BaseHTTPRequestHandler):
         if action == "add":
             ip = str(body.get("ip", "")).strip()
             label = str(body.get("label", "")).strip()
+            group = str(body.get("group", "")).strip()[:GROUP_NAME_MAX]
             if not IP_RE.match(ip):
                 result = {"ok": False, "message": "IP / 主机名不合法"}
             elif any(d["ip"] == ip for d in devs):
                 result = {"ok": False, "message": "该设备已存在"}
             else:
-                devs.append({"ip": ip, "label": label, "enabled": True})
+                devs.append({"ip": ip, "label": label, "group": group, "enabled": True})
                 save_devices(devs)
                 ok, msg, bat = spawn_key_install(ip)
                 result = {"ok": ok, "bat": bat, "devices": devs,
@@ -2258,13 +2473,16 @@ class Handler(BaseHTTPRequestHandler):
             found = False
             for d in devs:
                 if d["ip"] == ip:
-                    d["label"] = str(body.get("label", "")).strip()
+                    if "label" in body:
+                        d["label"] = str(body.get("label") or "").strip()
+                    if "group" in body:
+                        d["group"] = str(body.get("group") or "").strip()[:GROUP_NAME_MAX]
                     found = True
             if not found:
                 result = {"ok": False, "message": "设备不存在"}
             else:
                 save_devices(devs)
-                result = {"ok": True, "message": "备注已保存", "devices": devs}
+                result = {"ok": True, "message": "已保存", "devices": devs}
         elif action == "rekey":
             ip = str(body.get("ip", "")).strip()
             if not any(d["ip"] == ip for d in devs):
@@ -2284,6 +2502,9 @@ class Handler(BaseHTTPRequestHandler):
             mk = str(body.get("mine_key", cur["mine_key"]) or "").strip()
             su = str(body.get("ssh_user", cur["ssh_user"]) or "").strip() or DEFAULT_SSH_USER
             sk = str(body.get("ssh_key", cur["ssh_key"]) or "").strip()
+            gi = cur.get("group_intervals") or {}
+            if "group_intervals" in body:
+                gi = clean_group_intervals(body.get("group_intervals"))
             if v not in AUTO_CHOICES:
                 result = {"ok": False, "message": "自动刷新间隔不合法"}
             elif len(mk) > MINE_KEY_MAX:
@@ -2296,7 +2517,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": False, "message": "SSH 私钥文件不存在：%s" % sk}
             else:
                 cur.update({"auto_refresh": v, "mine_key": mk,
-                            "ssh_user": su, "ssh_key": sk})
+                            "ssh_user": su, "ssh_key": sk,
+                            "group_intervals": gi})
                 save_devices(devs, cur)
                 result = {"ok": True, "message": "设置已保存", "settings": cur,
                           "devices": devs, "pub": pubkey_path() or ""}
