@@ -336,7 +336,11 @@ PHASE1_CMD = (
     "echo @@L; cat /proc/loadavg; "
     "echo @@S; cat /etc/vaws/host-info.json 2>/dev/null; "
     "grep -hE 'VAWS_NPU_SOC|SOC_VERSION' /etc/profile.d/vaws-ascend-env.sh 2>/dev/null; "
-    "echo @@N; _t0=$(date +%s%N); npu-smi info 2>&1; _t1=$(date +%s%N); "
+    "echo @@N; _t0=$(date +%s%N); "
+    "_nsmi=$(command -v npu-smi 2>/dev/null); "
+    "[ -x \"$_nsmi\" ] || _nsmi=/usr/local/bin/npu-smi; "
+    "[ -x \"$_nsmi\" ] || _nsmi=/usr/local/sbin/npu-smi; "
+    "\"$_nsmi\" info 2>&1; _t1=$(date +%s%N); "
     "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
     "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
     "echo @@F; df -hP 2>&1; "
@@ -466,8 +470,32 @@ def soc_sku(soc):
     return m.group(1) if m else ""
 
 
+def detect_series(npu_model, npu_soc, label):
+    """推断平台系列（A2/A3/A5）。
+
+    优先按芯片型号：910B*→A2，950*→A5，910C / Ascend910 / 9382→A3；
+    型号取不到（机器不可达 / 未返回芯片数据）时按备注前缀 A2/A3/A5 兜底。
+    识别不了返回空串（面板归入「全部」）。
+    """
+    text = ("%s %s" % (npu_model or "", npu_soc or "")).upper()
+    if "910B" in text:
+        return "A2"
+    if "950" in text:
+        return "A5"
+    if "910C" in text or "ASCEND910" in text or "9382" in text:
+        return "A3"
+    m = re.match(r"^A([235])(?![0-9A-Za-z])", str(label or "").strip(), re.I)
+    return ("A" + m.group(1)) if m else ""
+
+
 def parse_npu(text):
     """解析 npu-smi info：返回 (version, chips[], procs[])。
+
+    兼容三种昇腾平台的 npu-smi 表格：
+      - 910C（A3，双 die）：Row A/B 均 3 列，Row B 首格 "Chip Phy-ID" 双数字
+      - 910B（A2，单 die）：Row A/B 均 3 列，Row B 首格仅 Chip 单数字
+      - 950DT（A5，单 die）：Row A/B 均 4 列（NPU ID / Name 独立成列），Row B
+        首两格为空、Bus-Id 位置为 NA 或真实值，其 NPU ID 取上方最近的 Row A
 
     chips: {npu, die, phy, health, power, temp, aicore, mem_use, mem_tot,
             hbm_use, hbm_tot}
@@ -477,6 +505,7 @@ def parse_npu(text):
     chips = {}
     procs = []
     rowa = {}  # npu -> {health, power, temp, name}，Row A 可能先于 Row B 出现
+    last_rowa_npu = None  # 最近一条 Row A 的 NPU 号（910B/950DT 的 Row B 不含 NPU 号，靠它关联）
     m = re.search(r"npu-smi\s+(\S+)\s+Version", text)
     if m:
         version = m.group(1)
@@ -485,6 +514,22 @@ def parse_npu(text):
         info2 = rowa.get(npu)
         if info2 and (npu, die) in chips:
             chips[(npu, die)].update(info2)
+
+    def add_chip(npu, die, phy, stat):
+        aicore = mem_use = mem_tot = hbm_use = hbm_tot = 0
+        m2 = HBM_RE.match(stat)
+        if m2:
+            aicore = _num(m2.group(1))
+            mem_use, mem_tot = int(m2.group(2)), int(m2.group(3))
+            hbm_use, hbm_tot = int(m2.group(4)), int(m2.group(5))
+        chips[(npu, die)] = {
+            "npu": npu, "die": die, "phy": phy, "name": "",
+            "health": "", "power": None, "temp": None,
+            "aicore": aicore,
+            "mem_use": mem_use, "mem_tot": mem_tot,
+            "hbm_use": hbm_use, "hbm_tot": hbm_tot,
+        }
+        apply_rowa(npu, die)
 
     for raw in text.splitlines():
         if "|" not in raw:
@@ -496,27 +541,24 @@ def parse_npu(text):
             cells = parts[1:-1]
 
         # -------- 芯片第二行：Row B（含 Bus-Id）--------
+        # 910C：首格 "Chip Phy-ID" 双数字；910B（A2）：首格仅 Chip 单数字
         if len(cells) == 3 and BUS_RE.match(cells[1]):
             toks = cells[0].split()
             if len(toks) >= 2 and toks[0].isdigit() and toks[1].isdigit():
                 # 表头为 "Chip  Phy-ID"：首 token = Chip(0/1)，次 token = Phy-ID(0-15)
-                # 卡号 npU = Phy-ID // 2，die = Chip
+                # 卡号 npu = Phy-ID // 2，die = Chip
                 chip, phy = int(toks[0]), int(toks[1])
-                npu, die = phy // 2, chip
-                m2 = HBM_RE.match(cells[2])
-                aicore = mem_use = mem_tot = hbm_use = hbm_tot = 0
-                if m2:
-                    aicore = _num(m2.group(1))
-                    mem_use, mem_tot = int(m2.group(2)), int(m2.group(3))
-                    hbm_use, hbm_tot = int(m2.group(4)), int(m2.group(5))
-                chips[(npu, die)] = {
-                    "npu": npu, "die": die, "phy": phy, "name": "",
-                    "health": "", "power": None, "temp": None,
-                    "aicore": aicore,
-                    "mem_use": mem_use, "mem_tot": mem_tot,
-                    "hbm_use": hbm_use, "hbm_tot": hbm_tot,
-                }
-                apply_rowa(npu, die)
+                add_chip(phy // 2, chip, phy, cells[2])
+            elif (len(toks) == 1 and toks[0].isdigit()
+                  and last_rowa_npu is not None):
+                # 910B（A2）：首格是 Chip 号（单 die 恒 0），NPU 号取最近 Row A
+                add_chip(last_rowa_npu, 0, None, cells[2])
+            continue
+
+        # -------- 950DT（A5）Row B：4 列，首格空、Bus-Id 位为 NA/真实值 --------
+        if (len(cells) == 4 and cells[0] == "" and last_rowa_npu is not None
+                and (cells[2] == "NA" or BUS_RE.match(cells[2]))):
+            add_chip(last_rowa_npu, 0, None, cells[3])
             continue
 
         # -------- 芯片第一行：Row A（含 Health）--------
@@ -534,18 +576,40 @@ def parse_npu(text):
                     continue
                 rowa[npu] = {"health": health, "power": power,
                              "temp": temp, "name": model}
+                last_rowa_npu = npu
                 apply_rowa(npu, 0)
                 apply_rowa(npu, 1)
             continue
 
+        # -------- 950DT（A5）Row A：4 列（NPU ID / Name / Health / 功耗温度）--------
+        if len(cells) == 4 and cells[2] in ("OK", "Warning", "Critical", "Health"):
+            if cells[0].isdigit() and cells[2] != "Health":  # 表头行跳过
+                npu = int(cells[0])
+                rest = cells[3].split()
+                power = _num(rest[0]) if len(rest) >= 1 else None
+                temp = _num(rest[1]) if len(rest) >= 2 else None
+                rowa[npu] = {"health": cells[2], "power": power,
+                             "temp": temp, "name": cells[1]}
+                last_rowa_npu = npu
+                apply_rowa(npu, 0)
+            continue
+
         # -------- 进程行 --------
-        # npu-smi 25.x 进程表为 4 列（无 "Process id in container"），26.x 为 5 列
+        # npu-smi 25.x 进程表为 4 列（无 "Process id in container"），26.x 为 5 列；
+        # 910C/910B 首格为 "NPU Die" 双数字，950DT 首格为 "NPU ID" 单数字
         if len(cells) in (4, 5):
             a, b = cells[0].split(), cells[1]
             if len(a) >= 2 and a[0].isdigit() and a[1].isdigit() and b.isdigit():
                 npu, die, pid = int(a[0]), int(a[1]), int(b)
                 procs.append({
                     "npu": npu, "die": die, "pid": pid,
+                    "name": cells[2],
+                    "mem": _num(cells[3]),
+                })
+            elif len(a) == 1 and a[0].isdigit() and b.isdigit():
+                # 950DT（A5）：单 die，首格即 NPU 号
+                procs.append({
+                    "npu": int(a[0]), "die": 0, "pid": int(b),
                     "name": cells[2],
                     "mem": _num(cells[3]),
                 })
@@ -654,7 +718,7 @@ def check_server(ip, label):
         "ip": ip, "label": label, "ok": False, "error": "",
         "hostname": "", "uptime": "", "loads": "",
         "npu_version": "", "npu_ms": None, "problem": "", "npu_model": "",
-        "npu_soc": "",
+        "npu_soc": "", "series": detect_series("", "", label),
         "card_total": 0, "card_idle": 0, "card_busy": 0,
         "chips": [], "npu_procs": [],
         "containers_running": [], "containers_exited": [],
@@ -687,6 +751,8 @@ def check_server(ip, label):
         names = [c.get("name", "") for c in chips if c.get("name")]
         if names:
             out["npu_model"] = max(set(names), key=names.count)
+    # 平台系列：芯片型号比 label 前缀可靠，拿到型号后精化
+    out["series"] = detect_series(out["npu_model"], out["npu_soc"], label)
 
     # npu-smi 耗时（远端 date 差值，毫秒）
     npu_ms = None
@@ -889,6 +955,7 @@ PAGE = r"""<!DOCTYPE html>
   select{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
          border-radius:6px;padding:5px 8px;font-size:12px;cursor:pointer}
   .muted{color:var(--dim)}
+  .hide{display:none!important}
   details summary{cursor:pointer;color:var(--dim);padding:4px 0}
   .err{color:var(--crit);padding:6px 0}
   .loading{color:var(--dim);padding:40px;text-align:center}
@@ -917,7 +984,18 @@ PAGE = r"""<!DOCTYPE html>
   .grp .board{margin-bottom:6px}
   .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;
         padding:10px 12px;border-left:3px solid var(--line);min-width:0;
-        cursor:grab;user-select:none}
+        cursor:grab;user-select:none;position:relative}
+  .tile:hover{border-color:var(--acc)}
+  /* 磁贴右上角：单机重新检查按钮 */
+  .tile-refresh{position:absolute;top:6px;right:6px;width:20px;height:20px;
+                display:flex;align-items:center;justify-content:center;
+                background:transparent;color:var(--dim);border:1px solid var(--line);
+                border-radius:50%;cursor:pointer;font-size:11px;line-height:1;
+                font-weight:400;padding:0;opacity:.55}
+  .tile-refresh:hover{opacity:1;color:var(--acc);border-color:var(--acc)}
+  .tile-refresh.spinning{animation:tileSpin 1s linear infinite;opacity:1;
+                         color:var(--acc);pointer-events:none}
+  @keyframes tileSpin{to{transform:rotate(360deg)}}
   .tile:active{cursor:grabbing}
   .tile.dragging{opacity:.35}
   .tile.drag-over{outline:2px dashed var(--acc);outline-offset:2px}
@@ -976,6 +1054,11 @@ PAGE = r"""<!DOCTYPE html>
   .toc-grp:hover{color:var(--fg);background:rgba(255,255,255,.08)}
   .toc-grp b{color:var(--fg);font-weight:600}
   .toc-grp .cnt{margin-left:auto;color:var(--dim);font-weight:500}
+  /* 目录底部：回到顶部 */
+  #toc .toc-top{flex:none;padding:8px 9px;border-top:1px solid var(--line);
+                text-align:center;color:var(--dim);font-size:11.5px;cursor:pointer;
+                user-select:none;white-space:nowrap}
+  #toc .toc-top:hover{background:var(--panel2);color:var(--fg)}
   .toc-item{display:flex;align-items:center;gap:6px;padding:4px 7px;border-radius:6px;
             cursor:pointer;font-size:11.5px;color:var(--fg);min-width:0}
   .toc-item:hover{background:var(--panel2)}
@@ -1071,6 +1154,14 @@ PAGE = r"""<!DOCTYPE html>
   <div class="stat"><span>我的进程</span><b id="s-mine" style="color:var(--ok)">-</b></div>
   <div class="spacer"></div>
   <div class="stat"><span>检查于</span><b id="s-time" class="mono">-</b></div>
+  <div class="stat"><span>筛选</span>
+    <select id="series" title="按平台系列筛选机器（A2=910B，A3=910C，A5=950）">
+      <option value="">全部</option>
+      <option value="A2">A2</option>
+      <option value="A3">A3</option>
+      <option value="A5">A5</option>
+    </select>
+  </div>
   <div class="stat"><span>自动刷新</span>
     <select id="auto" title="自动刷新间隔">
       <option value="0">关闭</option>
@@ -1081,7 +1172,7 @@ PAGE = r"""<!DOCTYPE html>
       <option value="300">5min</option>
     </select>
   </div>
-  <button id="btn" onclick="check()">刷新 / 重新检查</button>
+  <button id="btn" onclick="check(true)" title="重新检查（有平台筛选时只检查筛选出的机器；无筛选与自动刷新则检查全部机器）">刷新 / 重新检查</button>
   <button id="grpexp" class="ghost" onclick="setAllGroups(true)" title="展开所有分组">展开全部</button>
   <button id="grpcoll" class="ghost" onclick="setAllGroups(false)" title="收起所有分组">收起全部</button>
   <button id="ipbtn" class="ghost" onclick="sortByIp()" title="按 IP 段数字顺序重新排列全部机器（同网段自动聚拢），顺序会保存">按 IP 整理</button>
@@ -1098,6 +1189,7 @@ PAGE = r"""<!DOCTYPE html>
     <span><i style="background:#f85149"></i>不通</span>
   </div>
   <div class="toc-list" id="toc-list"></div>
+  <div class="toc-top" onclick="scrollToTop()" title="回到页面顶部">↑ 回到顶部</div>
 </nav>
 <div class="wrap" id="wrap">
   <div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>
@@ -1229,7 +1321,8 @@ function tileHtml(m){
     const s = STATE[m.ip];
     if(!s){
       const lb0 = m.label && m.label !== m.ip ? `<div class="t-lbl">${esc(m.label)}</div>` : "";
-      return `<div class="tile pend" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
+      return `<div class="tile pend" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
+        <button class="tile-refresh${REFRESHING.has(m.ip)?" spinning":""}" onclick="event.stopPropagation();checkOne('${esc(m.ip)}')" title="只重新检查这台机器">⟳</button>
         <div class="t-ip mono">${esc(m.ip)}</div>
         ${lb0}
         <div class="t-lb">检查中…</div></div>`;
@@ -1282,7 +1375,8 @@ function tileHtml(m){
         mineLine = `<div class="t-mine" title="我的进程 ${myProcs.length} 个（非容器）">★ 我的进程 ${myProcs.length} 个</div>`;
       }
     }
-    return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
+    return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
+      <button class="tile-refresh${REFRESHING.has(m.ip)?" spinning":""}" onclick="event.stopPropagation();checkOne('${esc(m.ip)}')" title="只重新检查这台机器">⟳</button>
       <div class="t-ip mono">${esc(s.ip)}</div>
       ${infoLine}
       ${num}
@@ -1475,7 +1569,7 @@ function renderServer(s){
     });
     const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
     body = `<div class="cbody">
-      <div class="sec-title">芯片状态（8 卡 × 2 die = 16）</div>
+      <div class="sec-title">芯片状态（${s.card_total} 卡 / ${s.chips.length} die）</div>
       <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
       <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
       ${procGroups(s.npu_procs)}
@@ -1517,10 +1611,52 @@ function renderServer(s){
 
 const STATE = {};   // ip -> 服务器结果；不存在表示尚未返回
 let META = [];
+const REFRESHING = new Set();   // 正在单机重新检查的 ip（磁贴 ⟳ 按钮转圈）
+
+// ---------------- 平台系列筛选（A2 / A3 / A5） ----------------
+let SERIES_FILTER = "";   // "" = 全部；后端返回 series（芯片型号推断），label 前缀兜底
+function seriesOf(ip){
+  const s = STATE[ip];
+  if(s && s.series) return s.series;
+  const m = META.find(x=>x.ip===ip);
+  const mm = /^A([235])(?![0-9A-Za-z])/.exec(String((m && m.label) || "").trim());
+  return mm ? ("A" + mm[1]) : "";
+}
+function seriesMatch(ip){
+  return !SERIES_FILTER || seriesOf(ip) === SERIES_FILTER;
+}
+// 筛选只影响可见性：磁贴 / 详情卡片 / 目录项统一加 .hide；统计也只算可见机器
+function applySeriesFilter(){
+  META.forEach(m=>{
+    const show = seriesMatch(m.ip);
+    document.querySelectorAll('.tile[data-ip="'+m.ip+'"]').forEach(el=>el.classList.toggle("hide", !show));
+    document.querySelectorAll('.toc-item[data-ip="'+m.ip+'"]').forEach(el=>el.classList.toggle("hide", !show));
+    const card = document.getElementById("srv-"+m.ip);
+    if(card) card.classList.toggle("hide", !show);
+  });
+  // 与分组展示融合：有筛选时，组内一台可见机器都没有的分组整组隐藏（页面分组块与目录组标题）
+  const gany = name => { const g = groupList().find(x=>x.name===name); return !!g && g.items.some(m=>seriesMatch(m.ip)); };
+  document.querySelectorAll("#wrap details.grp").forEach(gd=>{
+    if(!SERIES_FILTER){ gd.classList.remove("hide"); return; }
+    gd.classList.toggle("hide", !gany(gd.dataset.group));
+  });
+  document.querySelectorAll("#toc .toc-grp").forEach(t=>{
+    if(!SERIES_FILTER){ t.classList.remove("hide"); return; }
+    t.classList.toggle("hide", !gany(t.dataset.group));
+  });
+}
+function setSeriesFilter(v){
+  SERIES_FILTER = v || "";
+  applySeriesFilter();
+  summary();
+  showToast(SERIES_FILTER ? ("已筛选平台 " + SERIES_FILTER) : "已显示全部机器");
+}
 
 function summary(){
-  let on=0,idleCards=0,busyCards=0,crit=0,cont=0,proc=0,mine=0,pending=0,bad=0;
+  let on=0,idleCards=0,busyCards=0,crit=0,cont=0,proc=0,mine=0,pending=0,bad=0,total=0;
   META.forEach(m=>{
+    if(!seriesMatch(m.ip)) return;   // 筛选时只统计可见机器
+    total++;
     const s=STATE[m.ip];
     if(!s){pending++;return;}
     if(!s.ok){bad++;return;}
@@ -1533,7 +1669,7 @@ function summary(){
     busyCards += s.card_busy || 0;
     s.chips.forEach(c=>{ if(c.health==="Critical") crit++; });
   });
-  document.getElementById("s-on").textContent = on + (pending?(" / "+META.length+"（"+pending+" 检查中）"):"");
+  document.getElementById("s-on").textContent = on + (pending?(" / "+total+"（"+pending+" 检查中）"):"");
   document.getElementById("s-idle").textContent = idleCards;
   document.getElementById("s-busy").textContent = busyCards;
   document.getElementById("s-bad").textContent = bad;
@@ -1586,7 +1722,7 @@ function renderTOC(){
   };
   // 按页面上同样的分组顺序排列，组名行可点（跳到该组并展开）
   list.innerHTML = groupList().map(g=>
-    `<div class="toc-grp" onclick="tocJumpGroup('${esc(g.name)}')" title="跳到「${esc(g.name)}」分组">${esc(g.name)}<span class="cnt">${g.items.length}</span></div>`
+    `<div class="toc-grp" data-group="${esc(g.name)}" onclick="tocJumpGroup('${esc(g.name)}')" title="跳到「${esc(g.name)}」分组">${esc(g.name)}<span class="cnt">${g.items.length}</span></div>`
     + g.items.map(item).join("")
   ).join("");
 }
@@ -1607,6 +1743,11 @@ function tocJump(ip){
   // 不用平滑动画：部分内嵌浏览器里 behavior:'smooth' 会整个不动，即时跳转最可靠
   card.scrollIntoView({block:"start"});
   tocMarkActive(ip);
+}
+// 目录底部「回到顶部」：即时回顶并清除目录高亮
+function scrollToTop(){
+  window.scrollTo(0, 0);
+  tocMarkActive("");
 }
 // 页面滚动时同步目录高亮（当前可见的最上面一台）
 let tocRaf = null;
@@ -1648,6 +1789,7 @@ function renderAll(){
   });
   summary();
   renderTOC();
+  applySeriesFilter();   // 重绘会重建 DOM：筛选状态要重新套上
   requestAnimationFrame(()=>{
     // 刚点了目录跳转：重绘后重新对准目标卡片（跳转后 1.5s 内的重绘不打断定位）
     if(tocLockIp && (Date.now() - tocLockAt) < 1500){
@@ -1669,6 +1811,7 @@ function renderAll(){
 let running = false;
 let pendingRecheck = false;
 let tickTimer = null;
+let pendingManual = false;   // 排队中的重跑是否为手动（手动=只查当前筛选出的机器）
 
 // 重绘节流：92 台机器逐台返回时，避免每台都整体重绘一次
 let renderTimer = null;
@@ -1801,11 +1944,14 @@ async function refreshMeta(){
   return META;
 }
 
-async function check(){
-  if(running){ pendingRecheck = true; return; }
-  running = true; pendingRecheck = false;
+// manual=true（按钮点击）：只重新检查当前筛选（A2/A3/A5）内的机器；
+// 无参调用（首次加载 / 自动刷新 / 设备清单变更）：始终检查全部机器。
+async function check(manual){
+  if(running){ pendingRecheck = true; pendingManual = !!manual; return; }
+  running = true; pendingRecheck = false; pendingManual = !!manual;
   const btn=document.getElementById("btn");
   btn.disabled=true; btn.textContent="检查中…";
+  let list = META;
   if(!Object.keys(STATE).length){
     document.getElementById("wrap").innerHTML =
       `<div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>`;
@@ -1813,17 +1959,57 @@ async function check(){
   try{
     await refreshMeta();
     renderAll();
-    // 手动刷新：所有分组都过一遍（不受各组间隔限制）
-    const gs = groupList();
-    gs.forEach(g=>{ grpBusy[g.name] = false; });
-    await Promise.all(gs.map(g=>checkGroup(g.name)));
+    // 手动 + 有平台筛选：只重新检查筛选命中的机器（poolMap 限并发；被筛掉的机器保留旧数据）
+    // 首次加载 / 手动无筛选：所有分组都过一遍（不受各组间隔限制）
+    if(manual && SERIES_FILTER){
+      list = META.filter(m=>seriesMatch(m.ip));
+      await poolMap(list, 6, async m=>{
+        try{
+          const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
+          const d = await r.json();
+          STATE[m.ip] = d.server;
+          const t = document.getElementById("s-time");
+          if(t) t.textContent = d.checked_at;
+        }catch(e){
+          STATE[m.ip] = {ok:false, ip:m.ip, label:m.label, error:String(e),
+            chips:[], npu_procs:[], containers_running:[], containers_exited:[],
+            hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
+            card_total:0, card_idle:0, card_busy:0, duration_ms:0};
+        }
+        renderSoon();
+      });
+    }else{
+      const gs = groupList();
+      gs.forEach(g=>{ grpBusy[g.name] = false; });
+      await Promise.all(gs.map(g=>checkGroup(g.name)));
+    }
   }catch(e){
     document.getElementById("wrap").innerHTML =
       `<div class="card"><div class="cbody err">请求失败：${esc(e)}</div></div>`;
   }finally{
     running = false;
     btn.disabled=false; btn.textContent="刷新 / 重新检查";
-    if(pendingRecheck){ pendingRecheck=false; check(); }
+    if(manual && SERIES_FILTER) showToast("已刷新筛选出的 " + list.length + " 台机器");
+    if(pendingRecheck){ pendingRecheck=false; const m0=pendingManual; pendingManual=false; check(m0); }
+  }
+}
+
+// 单机重新检查（磁贴右上角 ⟳）：只请求这一台，与全局刷新互不阻塞
+async function checkOne(ip){
+  if(!ip || REFRESHING.has(ip)) return;
+  REFRESHING.add(ip);
+  renderAll();          // 让该磁贴的 ⟳ 进入转圈状态
+  try{
+    const r = await fetch("/api/check?ip="+encodeURIComponent(ip),{cache:"no-store"});
+    const d = await r.json();
+    STATE[ip] = d.server;
+    document.getElementById("s-time").textContent = d.checked_at;
+    showToast("已刷新 " + ip);
+  }catch(e){
+    showToast("刷新 " + ip + " 失败：" + e);
+  }finally{
+    REFRESHING.delete(ip);
+    renderAll();
   }
 }
 
@@ -2099,6 +2285,28 @@ async function runMesh(){
 
 // ---------------- 看板拖动排序（下方卡片联动同一顺序） ----------------
 let dragIp = null;
+// 磁贴点击 → 跳到该机详情：与拖拽共存，按下位移 <6px 才视为点击
+// （无 mousedown 记录的合成/键盘 click 视为位移 0；刚拖完排序的残留 click 忽略）
+let tileMouseDown = null;
+let tileDraggedAt = 0;
+document.addEventListener("mousedown", e=>{
+  const t = e.target.closest && e.target.closest(".tile");
+  tileMouseDown = t ? {x:e.clientX, y:e.clientY} : null;
+}, true);
+document.addEventListener("click", e=>{
+  if(e.target.closest && e.target.closest(".tile-refresh")) return;   // 单机刷新按钮自己处理
+  const t = e.target.closest && e.target.closest(".tile");
+  if(!t) return;
+  if(tileMouseDown){
+    const dx = e.clientX - tileMouseDown.x, dy = e.clientY - tileMouseDown.y;
+    tileMouseDown = null;
+    if(dx*dx + dy*dy > 36) return;   // 按下后拖动过：是排序拖拽，不是点击
+  }else if(Date.now() - tileDraggedAt < 300){
+    return;                          // 刚拖完排序，忽略紧随的残留 click
+  }
+  const ip = t.dataset.ip;
+  if(ip) tocJump(ip);              // 复用目录跳转：滚动 + 目录高亮 + 重绘锁定
+});
 function clearDragMarks(){
   document.querySelectorAll(".tile.drag-over,.tile.dragging")
     .forEach(x=>x.classList.remove("drag-over","dragging"));
@@ -2122,7 +2330,10 @@ document.addEventListener("dragleave", e=>{
   const t = e.target.closest && e.target.closest(".tile");
   if(t) t.classList.remove("drag-over");
 });
-document.addEventListener("dragend", ()=>{ clearDragMarks(); dragIp=null; });
+document.addEventListener("dragend", ()=>{
+  clearDragMarks(); dragIp=null;
+  tileDraggedAt = Date.now(); tileMouseDown = null;   // 拖完排序：短暂屏蔽残留 click
+});
 document.addEventListener("drop", async e=>{
   const t = e.target.closest && e.target.closest(".tile");
   clearDragMarks();
@@ -2185,6 +2396,8 @@ async function sortByIp(){
       setGrpOpen(d.dataset.group, d.open);
     }
   }, true);
+  const ssel = document.getElementById("series");
+  if(ssel) ssel.addEventListener("change", ()=>setSeriesFilter(ssel.value));
   // 弹窗：点击遮罩或按 Esc 关闭
   const ov = document.getElementById("dev-overlay");
   ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
@@ -2352,7 +2565,8 @@ def agent_status_payload():
                 "ip": s["ip"], "label": s.get("label", ""),
                 "group": gmap.get(s["ip"], ""),
                 "hostname": s.get("hostname", ""),
-                "state": st, "card_idle": idle, "card_total": total,
+                "state": st, "series": s.get("series", ""),
+                "card_idle": idle, "card_total": total,
                 "problem": s.get("problem", ""),
                 "error": "" if s.get("ok") else (s.get("error") or ""),
                 "occupied_by": [{"npu": p.get("npu"), "die": p.get("die"),
