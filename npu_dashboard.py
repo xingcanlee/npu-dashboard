@@ -7,7 +7,7 @@ NPU 巡检面板（只读）
   - docker ps -a   : 容器清单
   - /proc/<pid>/cgroup : 把占用 NPU 的进程映射回容器名称
 绝对只读：不 stop / 不 rm / 不 exec 进任何容器，不做任何变更。
-设备清单可在页面「设备管理」里增删 / 临时屏蔽，仅保存 ip / 备注 / 是否启用；
+设备清单可在页面「设备管理」里增删 / 临时屏蔽，支持逐台指定 SSH 账号 / 私钥；
 新增设备时弹本地 cmd 让用户输入一次临时密码写入公钥，程序不保存任何密码。
 本地监听 127.0.0.1:8765
 """
@@ -55,7 +55,7 @@ DEFAULT_SSH_USER = "root"
 # 自动探测私钥的优先顺序
 SSH_KEY_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
 
-# 设备清单落盘位置（只存 ip / 备注 / 是否启用，绝不保存任何密码）
+# 设备清单落盘位置（设备信息及可选 SSH 账号 / 私钥路径，绝不保存任何密码）
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
 
@@ -98,11 +98,17 @@ def load_devices():
         ip = str(d.get("ip", "")).strip()
         if not ip:
             continue
-        devs.append({
+        device = {
             "ip": ip,
             "label": str(d.get("label", "")).strip(),
             "enabled": bool(d.get("enabled", True)),
-        })
+        }
+        # 导入工具写入逐台登录配置；保留这些字段，避免页面修改备注等操作丢失。
+        for field in ("ssh_user", "ssh_key"):
+            value = str(d.get(field, "") or "").strip()
+            if value:
+                device[field] = value
+        devs.append(device)
     return devs if devs else [dict(d) for d in DEFAULT_DEVICES]
 
 
@@ -139,8 +145,20 @@ def load_settings():
     return out
 
 
-def ssh_user():
-    """当前使用的 SSH 登录用户名。"""
+def device_ssh_setting(ip, field):
+    """设备级 SSH 设置；未覆盖时由调用方使用全局设置。"""
+    if ip:
+        for device in load_devices():
+            if device["ip"] == ip:
+                return device.get(field, "")
+    return ""
+
+
+def ssh_user(ip=None):
+    """SSH 登录用户名：设备设置 > 全局设置 > root。"""
+    override = device_ssh_setting(ip, "ssh_user")
+    if override:
+        return override
     return load_settings().get("ssh_user") or DEFAULT_SSH_USER
 
 
@@ -163,8 +181,12 @@ def detect_ssh_key():
     return ""
 
 
-def resolve_ssh_key():
-    """最终使用的私钥：设置项 ssh_key（存在时）> 自动探测。"""
+def resolve_ssh_key(ip=None):
+    """最终使用的私钥：设备设置 > 全局设置 > 自动探测。"""
+    override = device_ssh_setting(ip, "ssh_key")
+    if override:
+        # 显式的设备私钥不可用时让 SSH 报错，避免悄悄换用其它凭据。
+        return override
     k = load_settings().get("ssh_key") or ""
     if k and os.path.isfile(k):
         return k
@@ -192,18 +214,18 @@ def enabled_devices():
     return [d for d in load_devices() if d["enabled"]]
 
 
-def pubkey_path():
+def pubkey_path(ip=None):
     """返回当前使用的公钥路径（<私钥>.pub）；未探测到私钥则返回 None。"""
-    key = resolve_ssh_key()
+    key = resolve_ssh_key(ip)
     if not key:
         return None
     pub = key + ".pub"
     return pub if os.path.exists(pub) else key
 
 
-def read_pubkey():
+def read_pubkey(ip=None):
     """读取公钥文本；无 .pub 时用 ssh-keygen -y 从私钥派生（不落盘）。"""
-    key = resolve_ssh_key()
+    key = resolve_ssh_key(ip)
     if not key:
         return "", "未找到 SSH 私钥（请确认 ~/.ssh 下存在 id_ed25519 / id_rsa 等）"
     pub = key + ".pub"
@@ -230,12 +252,12 @@ IP_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 
 def spawn_key_install(ip):
     """弹出 cmd 窗口，交互式输入登录密码把公钥写入目标机（不保存密码）。"""
-    pubkey, err = read_pubkey()
+    pubkey, err = read_pubkey(ip)
     if err:
         return False, err, ""
     if not pubkey:
         return False, "公钥为空，无法安装", ""
-    user = ssh_user()
+    user = ssh_user(ip)
     bat = os.path.join(tempfile.gettempdir(), "npu_add_%s.bat" % ip.replace(".", "_"))
     # 公钥直接内联进远端命令（不经过 ssh 的 stdin）。
     # 用 type 管道喂 stdin 时，ssh 可能把 stdin 当作密码来源消耗掉，
@@ -304,7 +326,7 @@ DF_NFS_RE = re.compile(r"^[^/\s]+:/")
 
 def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
     """执行一条只读远程命令，返回 (ok, stdout, stderr)。"""
-    key = resolve_ssh_key()
+    key = resolve_ssh_key(ip)
     argv = [
         "ssh",
         # -n / stdin=DEVNULL：让 ssh 不从当前控制台读取标准输入。
@@ -312,7 +334,7 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
         # 间歇性阻塞（Windows OpenSSH 已知问题），表现为偶发 85~160s 长尾超时。
         "-n",
         "-o", "HostName=" + ip,
-        "-o", "User=" + ssh_user(),
+        "-o", "User=" + ssh_user(ip),
     ]
     if key:
         # 显式指定私钥并只用该私钥，避免误用其它 key / ssh-agent
@@ -1048,7 +1070,7 @@ PAGE = r"""<!DOCTYPE html>
         用于把容器 / NPU 进程标记为「我的」（命中任一关键词即可）。多个关键词请用 <b>逗号</b>（, 或 ，）、<b>空格</b>、<b>分号</b>（; 或 ；）或 <b>顿号</b>（、）分隔。
       </div>
       <div class="addrow">
-        <input type="text" id="dev-ip" placeholder="IP 或主机名，如 10.246.63.24" style="flex:1.2;min-width:180px">
+        <input type="text" id="dev-ip" placeholder="IP 或主机名，如 192.0.2.10" style="flex:1.2;min-width:180px">
         <input type="text" id="dev-label" placeholder="备注（可选）" style="flex:1;min-width:140px">
         <button id="dev-addbtn" onclick="addDevice()">添加并配置公钥</button>
       </div>
@@ -1058,8 +1080,8 @@ PAGE = r"""<!DOCTYPE html>
       </tr></thead><tbody id="dev-list"></tbody></table>
     </div>
     <div class="mfoot">
-      连接一律使用公钥认证，用户名与私钥可在此配置（留空默认 root / 自动探测本机 ~/.ssh）。<br>
-      新增设备时仅弹出本地 cmd 窗口让您输入一次临时密码以写入公钥，<b>本面板不保存任何密码</b>（清单只记录 IP / 备注 / 是否启用）。<br>
+      连接使用公钥认证，导入的逐台账号 / 私钥优先于这里的全局设置（留空默认 root / 自动探测本机 ~/.ssh）。<br>
+      新增设备时仅弹出本地 cmd 窗口让您输入一次临时密码以写入公钥，<b>本面板不保存任何密码</b>。<br>
       「修改密码」＝重新弹出 cmd 窗口输入该机登录密码，用于重新认证并重装公钥（同样不保存密码）。<br>
       公钥：<span class="mono" id="dev-pub">-</span><br>
       清单文件：<span class="mono" id="dev-file">-</span>
@@ -1614,7 +1636,7 @@ function renderDevices(){
     <tr class="${d.enabled?'':'dim-row'}">
       <td><label class="sw"><input type="checkbox" ${d.enabled?'checked':''}
           onchange="toggleDevice('${esc(d.ip)}', this.checked)">${d.enabled?'启用':'已屏蔽'}</label></td>
-      <td class="mono">${esc(d.ip)}</td>
+      <td class="mono">${esc(d.ip)}${d.ssh_user?`<div class="muted">SSH: ${esc(d.ssh_user)}</div>`:''}</td>
       <td><input class="lbl-in" type="text" value="${esc(d.label||'')}" placeholder="备注（可直接修改）"
           onchange="updateLabel('${esc(d.ip)}', this.value)"
           onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
@@ -1967,9 +1989,9 @@ AGENT_GUIDE_MD = """# NPU 巡检面板 — Agent 指南
 
 本机对清单内机器已配置公钥免密（BatchMode 可用）：
 
-    ssh root@<ip>
+    ssh <账号>@<ip>
 
-完整命令（含私钥路径）见 status 里每台机器的 `ssh_cmd` 字段。
+完整命令（含逐台账号和私钥路径）见 status 里每台机器的 `ssh_cmd` 字段。
 
 ## 3. 机房规矩（重要）
 
@@ -2058,10 +2080,10 @@ def agent_status_payload():
         devs = enabled_devices()
         with ThreadPoolExecutor(max_workers=10) as ex:
             results = list(ex.map(lambda d: check_server(d["ip"], d["label"]), devs))
-        key = resolve_ssh_key() or ""
-        user = ssh_user()
         machines, groups = [], {"ok": [], "partial": [], "full": [], "prob": [], "bad": []}
         for s in results:
+            key = resolve_ssh_key(s["ip"]) or ""
+            user = ssh_user(s["ip"])
             idle, total = s.get("card_idle") or 0, s.get("card_total") or 0
             if not s.get("ok"):
                 st = "bad"
@@ -2085,13 +2107,14 @@ def agent_status_payload():
                                  "container": p.get("container"), "name": p.get("name")}
                                 for p in (s.get("npu_procs") or [])][:20],
                 "ssh_cmd": ssh_cmd,
+                "ssh_user": user,
             })
         payload = {
             "service": "npu-dashboard",
             "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             "cache_seconds": AGENT_STATUS_TTL,
             "usage": "free=全空可直接用 partial=有空闲卡 full=无空闲卡 bad/prob=不可用；规矩见 /agents.md",
-            "ssh_user": user,
+            "ssh_user": ssh_user(),
             "machines": machines,
             "free": groups["ok"], "partial": groups["partial"], "full": groups["full"],
             "has_problem": groups["prob"], "unavailable": groups["bad"],
@@ -2390,7 +2413,8 @@ def main():
             webbrowser.open(url)
         return
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        from dashboard_import_ui import with_import
+        srv = ThreadingHTTPServer(("127.0.0.1", port), with_import(Handler, lambda: DEVICES_FILE))
     except OSError:
         print("port %d busy: another instance is probably running -> %s" % (port, url))
         if sys.stdout is None:   # pythonw 无窗口：直接把面板打开
