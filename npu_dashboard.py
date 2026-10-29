@@ -126,6 +126,10 @@ SSH_KEY_MAX = 512
 # 分组名最大长度；分组独立刷新间隔最多保存这么多组
 GROUP_NAME_MAX = 32
 GROUP_MAX = 40
+# 内置分组名（存储上默认组就是空字符串）
+GROUP_DEFAULT_NAME = "默认"
+# 页面版本（= 服务启动时间），显示在页头，方便确认浏览器里是不是最新页面
+BUILD_STAMP = time.strftime("%m-%d %H:%M")
 
 
 def clean_group_intervals(raw):
@@ -143,6 +147,18 @@ def clean_group_intervals(raw):
             continue
         if iv in AUTO_CHOICES:
             out[name] = iv
+    return out
+
+
+def clean_groups(raw):
+    """校验分组名列表（顺序即页面 tab 顺序）；去空、去重。"""
+    out = []
+    if not isinstance(raw, (list, tuple)):
+        return out
+    for item in list(raw)[:GROUP_MAX]:
+        name = str(item).strip()[:GROUP_NAME_MAX]
+        if name and name not in out:
+            out.append(name)
     return out
 
 
@@ -171,6 +187,12 @@ def load_settings():
         out["group_intervals"] = gi
     else:
         out.pop("group_intervals", None)
+    # 分组列表（允许有空组）：同样只在有内容时出现
+    gl = clean_groups(raw.get("groups"))
+    if gl:
+        out["groups"] = gl
+    else:
+        out.pop("groups", None)
     return out
 
 
@@ -220,6 +242,20 @@ def resolve_ssh_key(ip=None):
     if k and os.path.isfile(k):
         return k
     return detect_ssh_key()
+
+
+def group_names():
+    """页面 tab 上的分组顺序：默认 -> settings.groups -> 清单里实际用到的组。"""
+    out = [GROUP_DEFAULT_NAME]
+    for name in (load_settings().get("groups") or []):
+        name = str(name).strip()
+        if name and name not in out:
+            out.append(name)
+    for d in load_devices():
+        g = str(d.get("group") or "").strip()
+        if g and g not in out:
+            out.append(g)
+    return out[:GROUP_MAX + 1]
 
 
 def save_devices(devs, settings=None):
@@ -915,6 +951,16 @@ PAGE = r"""<!DOCTYPE html>
   .tab-r{display:flex;align-items:center;gap:6px;padding-bottom:8px;margin-left:auto;
          font-size:11.5px;color:var(--dim)}
   .tab-r > b{color:var(--fg);font-weight:600}
+  /* 设备管理里的分组条 */
+  .grpbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px;
+          padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:rgba(255,255,255,.02)}
+  .grp-chips{display:flex;gap:6px;flex-wrap:wrap}
+  .grp-chip{display:inline-flex;align-items:center;gap:6px;padding:3px 8px;border-radius:999px;
+            border:1px solid var(--line);background:var(--panel2);font-size:12px;color:var(--fg)}
+  .grp-chip b{color:var(--ok);font-weight:600}
+  .grp-chip .act{cursor:pointer;color:var(--dim);text-decoration:none;font-size:12px}
+  .grp-chip .act:hover{color:var(--acc)}
+  .grp-chip .act.del:hover{color:var(--crit)}
   .tile{background:var(--panel);border:1px solid var(--line);border-radius:10px;
         padding:10px 12px;border-left:3px solid var(--line);min-width:0;
         cursor:grab;user-select:none}
@@ -1071,6 +1117,8 @@ PAGE = r"""<!DOCTYPE html>
   <div class="stat"><span>我的进程</span><b id="s-mine" style="color:var(--ok)">-</b></div>
   <div class="spacer"></div>
   <div class="stat"><span>检查于</span><b id="s-time" class="mono">-</b></div>
+  <span class="muted mono" id="build" style="font-size:10.5px;opacity:.75"
+        title="页面版本（= 面板服务启动时间）；看到的和代码不一致就 Ctrl+F5">v__BUILD__</span>
   <div class="stat"><span>自动刷新</span>
     <select id="auto" title="自动刷新间隔">
       <option value="0">关闭</option>
@@ -1142,6 +1190,13 @@ PAGE = r"""<!DOCTYPE html>
         <button id="dev-addbtn" onclick="addDevice()">添加并配置公钥</button>
       </div>
       <div id="dev-msg" class="muted" style="margin-bottom:10px"></div>
+      <div class="grpbar">
+        <span class="muted">分组</span>
+        <span id="grp-chips" class="grp-chips"></span>
+        <input id="grp-new" type="text" placeholder="新分组名" style="width:132px"
+               onkeydown="if(event.key==='Enter'){event.preventDefault();addGroup();}">
+        <button class="mini ghost" onclick="addGroup()">+ 新增</button>
+      </div>
       <table><thead><tr>
         <th style="width:110px">状态</th><th>IP</th><th>备注</th><th style="width:130px">分组</th><th style="width:150px">操作</th>
       </tr></thead><tbody id="dev-list"></tbody></table>
@@ -1306,8 +1361,10 @@ let TAB = (()=>{                                 // 当前选中的分组（?tab
 })();
 
 function groupOf(m){ return (m && m.group ? String(m.group).trim() : "") || GRP_DEFAULT; }
+let META_GROUPS = [];                            // 服务端给的分组顺序（含暂时没有机器的空组）
 function groupList(){
   const map = new Map();
+  META_GROUPS.forEach(n=>map.set(n || GRP_DEFAULT, []));
   META.forEach(m=>{
     const g = groupOf(m);
     if(!map.has(g)) map.set(g, []);
@@ -1676,11 +1733,30 @@ let running = false;
 let pendingRecheck = false;
 let tickTimer = null;
 
-// 重绘节流：92 台机器逐台返回时，避免每台都整体重绘一次
+// 重绘节流：逐台返回时合并成一次整页重绘；弹窗打开时先不重绘（关掉再补）
 let renderTimer = null;
 function renderSoon(){
   if(renderTimer) return;
-  renderTimer = setTimeout(()=>{ renderTimer = null; renderAll(); }, 150);
+  renderTimer = setTimeout(()=>{
+    renderTimer = null;
+    const ov = document.getElementById("dev-overlay");
+    if(ov && ov.classList.contains("show")) return;
+    renderAll();
+  }, 200);
+}
+
+// 非当前 tab 的组在后台刷新时，只更新顶部 tab 上的数字，不重绘整页
+let tabsTimer = null;
+function tabsSoon(){
+  if(tabsTimer) return;
+  tabsTimer = setTimeout(()=>{
+    tabsTimer = null;
+    const el = document.querySelector("#wrap .tabs");
+    if(!el) return;
+    const box = document.createElement("div");
+    box.innerHTML = renderTabs();
+    if(box.firstElementChild) el.replaceWith(box.firstElementChild);
+  }, 400);
 }
 
 // 自动刷新：每秒看一眼，哪一组到了自己的间隔就只刷那一组
@@ -1763,12 +1839,13 @@ async function checkGroup(name){
           hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
           card_total:0, card_idle:0, card_busy:0, duration_ms:0};
       }
-      renderSoon();
+      // 只有当前 tab 那组才整页重绘；其它组在后台刷，只更新 tab 上的数字
+      if(name === activeGroupName()) renderSoon(); else tabsSoon();
     });
   } finally {
     grpBusy[name] = false;
   }
-  renderSoon();
+  if(name === activeGroupName()) renderSoon(); else tabsSoon();
 }
 
 // 修改某一组的独立刷新间隔（持久化到 settings.group_intervals）
@@ -1817,6 +1894,7 @@ function applySettings(st){
 async function refreshMeta(){
   const meta = await (await fetch("/api/servers",{cache:"no-store"})).json();
   META = meta.servers;
+  META_GROUPS = Array.isArray(meta.groups) ? meta.groups : [];
   const ips = new Set(META.map(m=>m.ip));
   Object.keys(STATE).forEach(ip=>{ if(!ips.has(ip)) delete STATE[ip]; });
   return META;
@@ -1853,11 +1931,22 @@ let DEVICES = [];
 let DEV_PUB = "";
 
 function openDevices(){
-  document.getElementById("dev-overlay").classList.add("show");
+  const ov = document.getElementById("dev-overlay");
+  ov.classList.add("show");
   document.getElementById("dev-msg").textContent = "";
+  // 秒开：先用上一次拿到的清单渲染，再去后台刷新（避免点了之后空白等接口）
+  if(DEVICES.length){
+    renderDevices();
+  }else{
+    document.getElementById("dev-list").innerHTML =
+      `<tr><td colspan="5" class="muted">加载中…</td></tr>`;
+  }
   reloadDevices();
 }
-function closeDevices(){ document.getElementById("dev-overlay").classList.remove("show"); }
+function closeDevices(){
+  document.getElementById("dev-overlay").classList.remove("show");
+  renderAll();          // 弹窗期间暂停了主页面重绘，这里补一次
+}
 
 async function reloadDevices(){
   try{
@@ -1890,14 +1979,71 @@ function renderDevices(){
     </tr>`).join("") : `<tr><td colspan="5" class="muted">暂无设备</td></tr>`;
   document.getElementById("dev-list").innerHTML = rows;
   document.getElementById("dev-pub").textContent = DEV_PUB || "-";
+  renderGroupChips();
   // 分组下拉建议：已有的组（含空组名 => 默认）
   const dl = document.getElementById("grp-names");
   if(dl){
     const names = new Set([GRP_DEFAULT]);
     DEVICES.forEach(d=>{ if(d.group) names.add(d.group); });
     Object.keys(GROUP_INTERVALS).forEach(n=>names.add(n));
+    META_GROUPS.forEach(n=>names.add(n));
     dl.innerHTML = [...names].map(n=>`<option value="${esc(n)}"></option>`).join("");
   }
+}
+
+// 设备管理里的分组条：显示每组台数，可改名 / 删除
+function renderGroupChips(){
+  const el = document.getElementById("grp-chips");
+  if(!el) return;
+  el.innerHTML = groupList().map(g=>{
+    const isDef = g.name === GRP_DEFAULT;
+    return `<span class="grp-chip">${esc(g.name)} <b>${g.items.length}</b>
+      ${isDef ? "" : `<a class="act" href="javascript:void(0)" onclick="renameGroup('${esc(g.name)}')" title="重命名">✎</a><a class="act del" href="javascript:void(0)" onclick="deleteGroup('${esc(g.name)}')" title="删除（组里的机器回到默认组）">✕</a>`}
+    </span>`;
+  }).join("");
+}
+
+async function applyGroupResult(r, fallback){
+  if(!r.ok){ showToast(r.message || fallback); return false; }
+  DEVICES = r.devices || DEVICES;
+  if(r.settings) applySettings(r.settings);
+  await refreshMeta();
+  renderDevices();
+  renderAll();
+  showToast(r.message || fallback);
+  return true;
+}
+
+async function addGroup(){
+  const el = document.getElementById("grp-new");
+  const name = ((el && el.value) || "").trim();
+  if(!name){ showToast("请输入分组名"); return; }
+  try{
+    const r = await postDevice({action:"group_add", name});
+    if(await applyGroupResult(r, "新增失败")){ if(el) el.value = ""; setTab(name); }
+  }catch(e){ showToast("新增失败：" + e.message); }
+}
+
+async function renameGroup(oldName){
+  const input = prompt("把分组「" + oldName + "」改名为：", oldName);
+  if(input === null) return;
+  const nv = input.trim();
+  if(!nv || nv === oldName) return;
+  try{
+    const r = await postDevice({action:"group_rename", name:oldName, new:nv});
+    if(await applyGroupResult(r, "改名失败")){ if(TAB === oldName) setTab(nv); }
+  }catch(e){ showToast("改名失败：" + e.message); }
+}
+
+async function deleteGroup(name){
+  const g = groupList().find(x=>x.name===name);
+  const n = g ? g.items.length : 0;
+  const tip = "删除分组「" + name + "」？" + (n ? ("\n这 " + n + " 台机器会回到「" + GRP_DEFAULT + "」分组（机器本身不删）。") : "");
+  if(!confirm(tip)) return;
+  try{
+    const r = await postDevice({action:"group_delete", name});
+    if(await applyGroupResult(r, "删除失败")){ if(TAB === name) setTab(GRP_DEFAULT); }
+  }catch(e){ showToast("删除失败：" + e.message); }
 }
 
 async function postDevice(body){
@@ -2414,7 +2560,8 @@ class Handler(BaseHTTPRequestHandler):
             data = json.dumps(
                 {"servers": [{"ip": d["ip"], "label": d["label"],
                               "group": d.get("group", "")}
-                             for d in enabled_devices()]},
+                             for d in enabled_devices()],
+                 "groups": group_names()},
                 ensure_ascii=False,
             ).encode("utf-8")
             self._send(200, "application/json; charset=utf-8", data)
@@ -2479,7 +2626,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload, ensure_ascii=False).encode("utf-8"))
         elif path == "/" or path.startswith("/index"):
-            self._send(200, "text/html; charset=utf-8", PAGE.encode("utf-8"))
+            # 页面版本 = 服务启动时间：用来判断浏览器里跑的是不是当前这份代码
+            self._send(200, "text/html; charset=utf-8",
+                       PAGE.replace("__BUILD__", BUILD_STAMP).encode("utf-8"))
         else:
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
@@ -2553,6 +2702,62 @@ class Handler(BaseHTTPRequestHandler):
                 result = {"ok": ok, "bat": bat, "devices": devs,
                           "message": msg if not ok
                           else "已弹出 cmd 窗口，请输入该机登录密码重新认证"}
+        elif action in ("group_add", "group_rename", "group_delete"):
+            cur = load_settings()
+            names = list(cur.get("groups") or [])
+            for d in devs:                      # 手写清单里用到的组也算作已知分组
+                g = str(d.get("group") or "").strip()
+                if g and g not in names:
+                    names.append(g)
+            gi = dict(cur.get("group_intervals") or {})
+            name = str(body.get("name") or "").strip()[:GROUP_NAME_MAX]
+            new = str(body.get("new") or "").strip()[:GROUP_NAME_MAX]
+            msg = ""
+            if action == "group_add":
+                if not name:
+                    result = {"ok": False, "message": "分组名不能为空"}
+                elif name == GROUP_DEFAULT_NAME:
+                    result = {"ok": False, "message": "「%s」是内置分组" % name}
+                elif name in names:
+                    result = {"ok": False, "message": "分组「%s」已存在" % name}
+                elif len(names) >= GROUP_MAX:
+                    result = {"ok": False, "message": "分组太多了（最多 %d 个）" % GROUP_MAX}
+                else:
+                    names.append(name)
+                    msg = "已新增分组「%s」" % name
+            elif action == "group_rename":
+                if name == GROUP_DEFAULT_NAME or name not in names:
+                    result = {"ok": False, "message": "只能重命名自己新建的分组"}
+                elif not new:
+                    result = {"ok": False, "message": "新分组名不能为空"}
+                elif new == GROUP_DEFAULT_NAME or new in names:
+                    result = {"ok": False, "message": "分组名「%s」已被占用" % new}
+                else:
+                    for d in devs:
+                        if str(d.get("group") or "").strip() == name:
+                            d["group"] = new
+                    if name in gi:
+                        gi[new] = gi.pop(name)
+                    names[names.index(name)] = new
+                    msg = "分组「%s」已改名为「%s」" % (name, new)
+            else:  # group_delete
+                if name == GROUP_DEFAULT_NAME or name not in names:
+                    result = {"ok": False, "message": "只能删除自己新建的分组"}
+                else:
+                    moved = 0
+                    for d in devs:
+                        if str(d.get("group") or "").strip() == name:
+                            d["group"] = ""
+                            moved += 1
+                    gi.pop(name, None)
+                    names.remove(name)
+                    msg = ("已删除分组「%s」%s" % (name, "，%d 台机器回到「%s」" % (moved, GROUP_DEFAULT_NAME) if moved else ""))
+            if result.get("ok") is not False:
+                cur["groups"] = names
+                cur["group_intervals"] = gi
+                save_devices(devs, cur)
+                result = {"ok": True, "message": msg, "devices": devs,
+                          "settings": cur}
         elif action == "settings":
             cur = load_settings()
             try:
