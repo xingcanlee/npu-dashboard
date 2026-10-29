@@ -886,6 +886,9 @@ PAGE = r"""<!DOCTYPE html>
   .lbl{color:var(--dim)}
   .tag{font-size:11px;padding:1px 7px;border-radius:10px;border:1px solid var(--line);
        color:var(--dim)}
+  /* 少卡的机器：橙色标签 + 卡片左侧橙边 */
+  .tag.fewtag{color:#f0883e;border-color:rgba(240,136,62,.6);background:rgba(240,136,62,.10)}
+  .card.few{border-left:3px solid #f0883e}
   .cbody{padding:12px 14px}
   .grid{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
   @media(max-width:1200px){.grid{grid-template-columns:repeat(4,1fr)}}
@@ -981,6 +984,11 @@ PAGE = r"""<!DOCTYPE html>
   .tile .t-tot{font-size:14px;color:var(--dim);font-weight:400}
   .tile.full .t-num{color:var(--busy)} .tile.partial .t-num{color:#2dd4bf}
   .tile.bad .t-num{color:var(--crit)}
+  /* 少卡（<8 张）的机器：数字变橙 + 角标，一眼和正常机区分 */
+  .tile .t-num.few{color:#f0883e}
+  .tile .t-num .t-few{font-size:10px;font-weight:600;color:#f0883e;border:1px solid rgba(240,136,62,.55);
+                      border-radius:5px;padding:1px 4px;margin-left:6px;vertical-align:middle;line-height:1.4}
+  .tile.few{box-shadow:inset 0 0 0 1px rgba(240,136,62,.35)}
   .tile .t-lb{font-size:11px;color:var(--dim)}
   .tile .t-prob{font-size:11px;color:var(--crit);margin-top:5px}
   /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
@@ -1278,6 +1286,8 @@ function serverState(s){
 }
 const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
                       full:"#a371f7", partial:"#2dd4bf", ok:"#3fb950" };
+// 这批机器的标准卡数：少一张就标橙，提示"卡少了"
+const CARD_STD = 8;
 
 function tileHtml(m){
     const s = STATE[m.ip];
@@ -1312,8 +1322,10 @@ function tileHtml(m){
       topLine = `<div class="t-top" title="占卡最多的容器：${esc(tops[0].name)}（${n} 张卡）">📦 ${esc(tops[0].name)} · ${n} 卡</div>`;
     }
     let num;
+    // 卡数比标准（8）少的机器：数字用橙色 + 角标提示，别当成正常机器
+    const fewCards = s.ok && s.card_total > 0 && s.card_total < CARD_STD;
     if(s.ok && s.card_total>0){
-      num = `<div class="t-num">${s.card_idle}<span class="t-tot">/${s.card_total}</span></div>
+      num = `<div class="t-num${fewCards?" few":""}"${fewCards?` title="这台只有 ${s.card_total} 张卡（标准 ${CARD_STD} 张），可能有卡掉了或驱动没认全"`:""}>${s.card_idle}<span class="t-tot">/${s.card_total}</span>${fewCards?`<span class="t-few">${s.card_total}卡</span>`:""}</div>
              <div class="t-lb">空闲卡</div>`;
     }else{
       num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
@@ -1336,7 +1348,7 @@ function tileHtml(m){
         mineLine = `<div class="t-mine" title="我的进程 ${myProcs.length} 个（非容器）">★ 我的进程 ${myProcs.length} 个</div>`;
       }
     }
-    return `<div class="tile ${cls}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
+    return `<div class="tile ${cls}${fewCards?" few":""}" draggable="true" data-ip="${esc(m.ip)}" title="按住拖动可调整机器顺序">
       <div class="t-ip mono">${esc(s.ip)}</div>
       ${infoLine}
       ${num}
@@ -1547,7 +1559,7 @@ function renderServer(s){
     });
     const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
     body = `<div class="cbody">
-      <div class="sec-title">芯片状态（8 卡 × 2 die = 16）</div>
+      <div class="sec-title">芯片状态（${s.card_total||0} 卡 × 2 die = ${(s.card_total||0)*2}）${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}</div>
       <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
       <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
       ${procGroups(s.npu_procs)}
@@ -1574,13 +1586,14 @@ function renderServer(s){
     s.loads?`load ${s.loads}`:"",
     (s.npu_ms!=null)?`本次检查 ${(s.npu_ms/1000).toFixed(1)}s`:""
   ].filter(Boolean).join(" · ");
-  return `<div class="card" id="srv-${esc(s.ip)}">
+  return `<div class="card${(s.ok && s.card_total>0 && s.card_total<CARD_STD)?" few":""}" id="srv-${esc(s.ip)}">
     <div class="chead"${tip?` title="${esc(tip)}"`:""}>
       ${dot}
       <span class="ip mono">${esc(s.ip)}</span>
       ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
       ${(s.npu_ms!=null && s.npu_ms>20000)?`<span class="tag mono" style="color:#f85149;border-color:#f85149">npu-smi 响应 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
       ${s.problem?`<span class="tag" style="color:#f85149;border-color:#f85149">⚠ ${esc(s.problem)}</span>`:""}
+      ${(s.ok && s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" title="标准 ${CARD_STD} 张卡，这台只认出 ${s.card_total} 张">仅 ${s.card_total} 卡</span>`:""}
       <span class="spacer"></span>
     </div>
     ${body}
