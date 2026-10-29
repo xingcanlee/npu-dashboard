@@ -899,15 +899,16 @@ PAGE = r"""<!DOCTYPE html>
   @media(max-width:640px){.board{grid-template-columns:repeat(2,1fr)}}
   /* 分组：每组一个折叠块，标题行常驻；折叠后整组只剩一行 */
   .grp{margin:0 0 14px;border:1px solid var(--line);border-radius:12px;
-       background:rgba(255,255,255,.015);overflow:hidden}
-  .grp > summary{display:flex;align-items:center;gap:10px;padding:9px 12px;
-                 cursor:pointer;list-style:none;user-select:none;margin:0}
+       background:rgba(255,255,255,.015);overflow:hidden;scroll-margin-top:96px}
+  .grp > summary{display:flex;align-items:center;gap:10px;padding:10px 12px;
+                 cursor:pointer;list-style:none;user-select:none;margin:0;
+                 background:linear-gradient(90deg,rgba(88,166,255,.10),rgba(88,166,255,0) 65%)}
   .grp > summary::-webkit-details-marker{display:none}
-  .grp > summary::before{content:"\25B8";color:var(--dim);font-size:11px;flex:none}
+  .grp > summary::before{content:"\25B8";color:var(--acc);font-size:12px;flex:none;width:12px}
   .grp[open] > summary::before{content:"\25BE"}
-  .grp > summary:hover{background:rgba(255,255,255,.03)}
+  .grp > summary:hover{background:linear-gradient(90deg,rgba(88,166,255,.18),rgba(88,166,255,.02) 65%)}
   .grp[open] > summary{border-bottom:1px solid var(--line)}
-  .grp-name{font-weight:700;font-size:13px}
+  .grp-name{font-weight:700;font-size:14px;letter-spacing:.2px}
   .grp-meta{font-size:11.5px;color:var(--dim)}
   .grp-meta b.bad{color:var(--crit)}
   .grp-auto{display:flex;align-items:center;gap:5px;font-size:11px;color:var(--dim)}
@@ -955,7 +956,26 @@ PAGE = r"""<!DOCTYPE html>
               font-size:10px;color:var(--dim);border-bottom:1px solid var(--line);flex:none}
   .toc-legend span{display:inline-flex;align-items:center;gap:3px;white-space:nowrap}
   .toc-legend i{width:8px;height:8px;border-radius:50%;display:inline-block}
-  #toc .toc-list{overflow-y:auto;padding:4px;flex:1;min-height:0}
+  #toc .toc-list{overflow-y:auto;padding:4px 5px 4px 4px;flex:1;min-height:0;
+                 scrollbar-width:thin;scrollbar-color:#39424f transparent;
+                 scrollbar-gutter:stable}
+  /* 目录滚动条：细、无箭头、圆角，hover 才提亮 */
+  #toc .toc-list::-webkit-scrollbar{width:9px}
+  #toc .toc-list::-webkit-scrollbar-track{background:transparent;margin:2px 0}
+  #toc .toc-list::-webkit-scrollbar-thumb{
+    background:#333c49;border-radius:9px;
+    border:2px solid transparent;background-clip:padding-box}
+  #toc .toc-list::-webkit-scrollbar-thumb:hover{
+    background:#4d5a6d;background-clip:padding-box}
+  #toc .toc-list::-webkit-scrollbar-corner{background:transparent}
+  /* 目录里的分组小标题 */
+  .toc-grp{display:flex;align-items:center;gap:5px;margin:7px 2px 3px;padding:3px 5px;
+           font-size:10px;font-weight:700;color:var(--dim);letter-spacing:.3px;
+           border-radius:5px;background:rgba(255,255,255,.045);cursor:pointer}
+  .toc-grp:first-child{margin-top:1px}
+  .toc-grp:hover{color:var(--fg);background:rgba(255,255,255,.08)}
+  .toc-grp b{color:var(--fg);font-weight:600}
+  .toc-grp .cnt{margin-left:auto;color:var(--dim);font-weight:500}
   .toc-item{display:flex;align-items:center;gap:6px;padding:4px 7px;border-radius:6px;
             cursor:pointer;font-size:11.5px;color:var(--fg);min-width:0}
   .toc-item:hover{background:var(--panel2)}
@@ -1062,6 +1082,8 @@ PAGE = r"""<!DOCTYPE html>
     </select>
   </div>
   <button id="btn" onclick="check()">刷新 / 重新检查</button>
+  <button id="grpexp" class="ghost" onclick="setAllGroups(true)" title="展开所有分组">展开全部</button>
+  <button id="grpcoll" class="ghost" onclick="setAllGroups(false)" title="收起所有分组">收起全部</button>
   <button id="ipbtn" class="ghost" onclick="sortByIp()" title="按 IP 段数字顺序重新排列全部机器（同网段自动聚拢），顺序会保存">按 IP 整理</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
   <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
@@ -1290,7 +1312,12 @@ function groupList(){
   });
   return [...map.entries()].map(([name, items])=>({name, items}));
 }
-function grpOpen(name){ return GRP_OPEN[name] !== false; }   // 默认展开
+function grpOpen(name){ return GRP_OPEN[name] === true; }   // 默认全部收起，点标题展开
+// 展开 / 收起全部分组（顶部按钮）
+function setAllGroups(open){
+  groupList().forEach(g=>setGrpOpen(g.name, open));
+  renderAll();
+}
 function setGrpOpen(name, open){
   GRP_OPEN[name] = !!open;
   try{ localStorage.setItem("npu.grpOpen", JSON.stringify(GRP_OPEN)); }catch(_){}
@@ -1540,7 +1567,7 @@ function tocMarkActive(ip){
 function renderTOC(){
   const list = document.getElementById("toc-list");
   if(!list) return;
-  list.innerHTML = META.map(m=>{
+  const item = m=>{
     const s = STATE[m.ip];
     // 点位与磁贴/卡片同一套状态：蓝检查中 红不通 黄异常 紫满负荷 绿正常
     const st = serverState(s);
@@ -1556,7 +1583,19 @@ function renderTOC(){
       ${lbl?`<span class="mono">${esc(m.ip)}</span><span class="ti-label">${esc(lbl)}</span>`
            :`<span class="ti-label mono">${esc(m.ip)}</span>`}
     </div>`;
-  }).join("");
+  };
+  // 按页面上同样的分组顺序排列，组名行可点（跳到该组并展开）
+  list.innerHTML = groupList().map(g=>
+    `<div class="toc-grp" onclick="tocJumpGroup('${esc(g.name)}')" title="跳到「${esc(g.name)}」分组">${esc(g.name)}<span class="cnt">${g.items.length}</span></div>`
+    + g.items.map(item).join("")
+  ).join("");
+}
+// 目录里点组名：定位到该分组（折叠的先展开）
+function tocJumpGroup(name){
+  const d = [...document.querySelectorAll("details.grp")].find(x=>x.dataset.group===name);
+  if(!d) return;
+  if(!d.open){ d.open = true; setGrpOpen(name, true); }
+  d.scrollIntoView({block:"start"});
 }
 function tocJump(ip){
   const card = document.getElementById("srv-" + ip);
