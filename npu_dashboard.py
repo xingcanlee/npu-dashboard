@@ -372,6 +372,8 @@ PHASE1_CMD = (
     "echo @@L; cat /proc/loadavg; "
     "echo @@S; cat /etc/vaws/host-info.json 2>/dev/null; "
     "grep -hE 'VAWS_NPU_SOC|SOC_VERSION' /etc/profile.d/vaws-ascend-env.sh 2>/dev/null; "
+    "echo @@P; cat /sys/class/dmi/id/product_name 2>/dev/null; "
+    "cat /sys/class/dmi/id/board_name 2>/dev/null; "
     "echo @@N; _t0=$(date +%s%N); npu-smi info 2>&1; _t1=$(date +%s%N); "
     "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
     "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
@@ -438,11 +440,11 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
 
 def split_sections(text):
     """按 @@X 标记切分 Phase1 输出。"""
-    sec = {"H": "", "L": "", "S": "", "N": "", "T": "", "D": "", "F": ""}
+    sec = {"H": "", "L": "", "S": "", "P": "", "N": "", "T": "", "D": "", "F": ""}
     cur = None
     buf = []
     for line in text.splitlines():
-        m = re.match(r"^@@([HLSNTFDE])\s*$", line.strip())
+        m = re.match(r"^@@([HLSNTFDEP])\s*$", line.strip())
         if m:
             if cur is not None:
                 sec[cur] = "\n".join(buf).strip("\n")
@@ -500,6 +502,57 @@ def soc_sku(soc):
     """ascend910_9382 -> 9382（芯片型号 SKU）。"""
     m = re.search(r"_(\d{3,4})$", soc or "")
     return m.group(1) if m else ""
+
+
+# 芯片 SKU -> (芯片型号, 单卡 FP16 算力 T)。
+# SKU 取自 /etc/vaws/host-info.json 的 soc 字段（ascend910_9382 等），是硬件物料码；
+# 93xx 都是 Atlas A3 系列（910C，单卡双 die 合封，FP16 800 TFLOPS）；
+# 910Bx 按公开规格：B1 400T / B2 376T / B3 313T / B4 280T。
+SOC_CHIP = {
+    "9382": ("910C", 800),
+    "9362": ("910C", 800),
+    "9391": ("910C", 800),
+    "9392": ("910C", 800),
+    "910b1": ("910B1", 400),
+    "910b2": ("910B2", 376),
+    "910b3": ("910B3", 313),
+    "910b4": ("910B4", 280),
+}
+
+
+def soc_chip_key(soc):
+    """ascend910_9382 -> 9382；ascend910b1 -> 910b1。"""
+    low = (soc or "").strip().lower()
+    m = re.search(r"_(9\d{3})$", low) or re.search(r"^(9\d{3})$", low)
+    if m:
+        return m.group(1)
+    m = re.search(r"910(b\d)$", low)
+    if m:
+        return "910" + m.group(1)
+    return ""
+
+
+def chip_info(soc, product, chips):
+    """推断芯片型号 + 单卡算力：先用 SKU，再退整机产品名，最后看单 die HBM。
+
+    返回 (型号, 算力T, 依据说明)。
+    """
+    key = soc_chip_key(soc)
+    if key in SOC_CHIP:
+        name, t = SOC_CHIP[key]
+        return name, t, "SKU " + key
+    p = (product or "").upper()
+    if "A3" in p:
+        return "910C", 800, "整机 " + (product or "").strip()
+    if "A2" in p:
+        return "910B", 280, "整机 " + (product or "").strip()
+    # 910C 单 die 64GB HBM（整卡 128GB），910B 单 die 32GB（整卡 64GB）
+    hbm = max([c.get("hbm_tot") or 0 for c in chips] or [0])
+    if hbm >= 65536:
+        return "910C", 800, "单 die HBM %dGB" % (hbm // 1024)
+    if hbm >= 32768:
+        return "910B", 280, "单 die HBM %dGB" % (hbm // 1024)
+    return "", 0, ""
 
 
 def parse_npu(text):
@@ -690,7 +743,8 @@ def check_server(ip, label):
         "ip": ip, "label": label, "ok": False, "error": "",
         "hostname": "", "uptime": "", "loads": "",
         "npu_version": "", "npu_ms": None, "problem": "", "npu_model": "",
-        "npu_soc": "",
+        "npu_soc": "", "hw_product": "", "hw_board": "",
+        "npu_chip": "", "npu_tflops": 0, "npu_chip_src": "",
         "card_total": 0, "card_idle": 0, "card_busy": 0,
         "chips": [], "npu_procs": [],
         "containers_running": [], "containers_exited": [],
@@ -714,11 +768,18 @@ def check_server(ip, label):
     out["chips"] = chips
 
     # 芯片型号：优先取 /etc/vaws/host-info.json 的 soc（ascend910_9382 -> 9382），
-    # 取不到再退回 npu-smi Name 列（如 Ascend910）。
+    # 取不到再退回整机产品名 / 单 die HBM 推断；最后才用 npu-smi Name 列（Ascend910）。
     out["npu_soc"] = parse_soc(sec.get("S", ""))
+    pline = [l.strip() for l in sec.get("P", "").splitlines() if l.strip()]
+    out["hw_product"] = pline[0] if pline else ""
+    out["hw_board"] = pline[1] if len(pline) > 1 else ""
+    out["npu_chip"], out["npu_tflops"], out["npu_chip_src"] = chip_info(
+        out["npu_soc"], out["hw_product"], chips)
     sku = soc_sku(out["npu_soc"])
     if sku:
         out["npu_model"] = sku
+    elif out["npu_chip"]:
+        out["npu_model"] = out["npu_chip"]
     else:
         names = [c.get("name", "") for c in chips if c.get("name")]
         if names:
@@ -1301,11 +1362,20 @@ function tileHtml(m){
     const prob = serverProblem(s);
     const probShort = prob ? prob.split(/[：，]/)[0] : "";
     const lbl = m.label && m.label !== m.ip ? m.label : "";
-    // 备注与 NPU 型号同一行、同一（mono）字体：小巧灵 · NPU Ascend910
+    // 备注与 NPU 型号同一行、同一（mono）字体：小巧灵 · NPU 910C · 800T
     const infoBits = [];
     if (lbl) infoBits.push(esc(lbl));
-    if (s.npu_model) infoBits.push("NPU " + esc(s.npu_model));
-    const infoTitle = [s.npu_soc ? "NPU " + s.npu_soc : "", lbl].filter(Boolean).join(" · ");
+    if (s.npu_chip) {
+      infoBits.push("NPU " + esc(s.npu_chip) + (s.npu_tflops ? ` · ${s.npu_tflops}T` : ""));
+    } else if (s.npu_model) {
+      infoBits.push("NPU " + esc(s.npu_model));
+    }
+    const infoTitle = [
+      s.npu_chip ? `${s.npu_chip}：单卡 FP16 ${s.npu_tflops}T` + (s.npu_chip_src ? `（依据${s.npu_chip_src}）` : "") : "",
+      s.npu_soc ? "soc " + s.npu_soc : "",
+      s.hw_product || "",
+      lbl
+    ].filter(Boolean).join(" · ");
     const infoLine = infoBits.length
       ? `<div class="t-host mono"${infoTitle?` title="${esc(infoTitle)}"`:""}>${infoBits.join(" · ")}</div>` : "";
     // 占卡最多的容器：按容器聚合、数被占的不同 NPU 卡号，取最多者（并列取先出现者）
@@ -1559,7 +1629,7 @@ function renderServer(s){
     });
     const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
     body = `<div class="cbody">
-      <div class="sec-title">芯片状态（${s.card_total||0} 卡 × 2 die = ${(s.card_total||0)*2}）${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}</div>
+      <div class="sec-title">芯片状态（${s.card_total||0} 卡 × 2 die = ${(s.card_total||0)*2}）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}</div>
       <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
       <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
       ${procGroups(s.npu_procs)}
@@ -1580,7 +1650,9 @@ function renderServer(s){
   const lbl = s.label && s.label !== s.ip ? s.label : "";
   const tip = [
     s.hostname?`主机名 ${s.hostname}`:"",
-    s.npu_model?`NPU ${s.npu_model}${s.npu_soc?"："+s.npu_soc:""}`:"",
+    s.hw_product?`整机 ${s.hw_product}`:"",
+    s.npu_chip?`${s.npu_chip} · 单卡 FP16 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+s.npu_chip_src+"）":""}`:"",
+    s.npu_soc?`soc ${s.npu_soc}`:"",
     s.npu_version?`npu-smi ${s.npu_version}`:"",
     s.uptime||"",
     s.loads?`load ${s.loads}`:"",
@@ -2617,6 +2689,9 @@ class Handler(BaseHTTPRequestHandler):
                                       "hostname": "", "uptime": "", "loads": "",
                                       "npu_version": "", "npu_ms": None, "problem": "",
                                       "npu_model": "", "npu_soc": "",
+                                      "hw_product": "", "hw_board": "",
+                                      "npu_chip": "", "npu_tflops": 0,
+                                      "npu_chip_src": "",
                                       "card_total": 0, "card_idle": 0, "card_busy": 0,
                                       "docker_error": "", "duration_ms": 0}}
             self._send(200, "application/json; charset=utf-8",
