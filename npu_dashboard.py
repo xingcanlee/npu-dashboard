@@ -512,6 +512,7 @@ def parse_npu(text):
     version = ""
     chips = {}
     procs = []
+    current_npu = None  # 单 Chip 格式沿用上一行的 NPU 编号
     rowa = {}  # npu -> {health, power, temp, name}，Row A 可能先于 Row B 出现
     m = re.search(r"npu-smi\s+(\S+)\s+Version", text)
     if m:
@@ -535,24 +536,28 @@ def parse_npu(text):
         if len(cells) == 3 and BUS_RE.match(cells[1]):
             toks = cells[0].split()
             if len(toks) >= 2 and toks[0].isdigit() and toks[1].isdigit():
-                # 表头为 "Chip  Phy-ID"：首 token = Chip(0/1)，次 token = Phy-ID(0-15)
-                # 卡号 npU = Phy-ID // 2，die = Chip
+                # A3: Chip / Phy-ID，两个 die 对应一张卡。
                 chip, phy = int(toks[0]), int(toks[1])
                 npu, die = phy // 2, chip
-                m2 = HBM_RE.match(cells[2])
-                aicore = mem_use = mem_tot = hbm_use = hbm_tot = 0
-                if m2:
-                    aicore = _num(m2.group(1))
-                    mem_use, mem_tot = int(m2.group(2)), int(m2.group(3))
-                    hbm_use, hbm_tot = int(m2.group(4)), int(m2.group(5))
-                chips[(npu, die)] = {
-                    "npu": npu, "die": die, "phy": phy, "name": "",
-                    "health": "", "power": None, "temp": None,
-                    "aicore": aicore,
-                    "mem_use": mem_use, "mem_tot": mem_tot,
-                    "hbm_use": hbm_use, "hbm_tot": hbm_tot,
-                }
-                apply_rowa(npu, die)
+            elif len(toks) == 1 and toks[0].isdigit() and current_npu is not None:
+                # A2: 只有 Chip，卡号取紧邻的 Row A，不能按芯片号推算。
+                npu, die, phy = current_npu, int(toks[0]), None
+            else:
+                continue
+            m2 = HBM_RE.match(cells[2])
+            aicore = mem_use = mem_tot = hbm_use = hbm_tot = 0
+            if m2:
+                aicore = _num(m2.group(1))
+                mem_use, mem_tot = int(m2.group(2)), int(m2.group(3))
+                hbm_use, hbm_tot = int(m2.group(4)), int(m2.group(5))
+            chips[(npu, die)] = {
+                "npu": npu, "die": die, "phy": phy, "name": "",
+                "health": "", "power": None, "temp": None,
+                "aicore": aicore,
+                "mem_use": mem_use, "mem_tot": mem_tot,
+                "hbm_use": hbm_use, "hbm_tot": hbm_tot,
+            }
+            apply_rowa(npu, die)
             continue
 
         # -------- 芯片第一行：Row A（含 Health）--------
@@ -560,6 +565,7 @@ def parse_npu(text):
             toks = cells[0].split()
             if toks and toks[0].isdigit():
                 npu = int(toks[0])
+                current_npu = npu
                 health = cells[1]
                 # Row A 首格形如 "0  Ascend910"：第二 token 起为 NPU 型号
                 model = " ".join(toks[1:]).strip()
