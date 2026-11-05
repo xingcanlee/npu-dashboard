@@ -379,6 +379,8 @@ PHASE1_CMD = (
     "[ -x \"$_nsmi\" ] || _nsmi=/usr/local/bin/npu-smi; "
     "[ -x \"$_nsmi\" ] || _nsmi=/usr/local/sbin/npu-smi; "
     "\"$_nsmi\" info 2>&1; _t1=$(date +%s%N); "
+    # @@C：芯片级 board 信息，NPU Name 就是芯片 SKU（9382/9392/9362…），Board ID 0xB0~0xB3
+    "echo @@C; \"$_nsmi\" info -t board -i 0 -c 0 2>/dev/null | head -12; "
     "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
     "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
     "echo @@F; df -hP 2>&1; "
@@ -444,11 +446,11 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
 
 def split_sections(text):
     """按 @@X 标记切分 Phase1 输出。"""
-    sec = {"H": "", "L": "", "S": "", "P": "", "N": "", "T": "", "D": "", "F": ""}
+    sec = {"H": "", "L": "", "S": "", "P": "", "N": "", "C": "", "T": "", "D": "", "F": ""}
     cur = None
     buf = []
     for line in text.splitlines():
-        m = re.match(r"^@@([HLSNTFDEP])\s*$", line.strip())
+        m = re.match(r"^@@([HLSNCPTFDE])\s*$", line.strip())
         if m:
             if cur is not None:
                 sec[cur] = "\n".join(buf).strip("\n")
@@ -509,19 +511,27 @@ def soc_sku(soc):
 
 
 # 芯片 SKU -> (芯片型号, 单卡 FP16 算力 T)。
-# SKU 取自 /etc/vaws/host-info.json 的 soc 字段（ascend910_9382 等），是硬件物料码；
-# 93xx 都是 Atlas A3 系列（910C，单卡双 die 合封，FP16 800 TFLOPS）；
-# 910Bx 按公开规格：B1 400T / B2 376T / B3 313T / B4 280T。
+# 以 npu-smi info -t board -i 0 -c 0 的 NPU Name 为准（同时给出 Board ID）：
+#   9392  800T  Board 0xB0
+#   9382  752T  Board 0xB1
+#   9372  626T  Board 0xB2
+#   9362  562T  Board 0xB3
+# 以上都是 Atlas A3（910C 系列，双 die 合封，HBM 128GB/卡、带宽 1.6T*2）。
+# 910Bx 为 A2 平台，按公开规格；host-info.json 的 soc 字段可能写错或写成
+# "560t" 之类，所以只作为兜底，不再作为首选。
 SOC_CHIP = {
-    "9382": ("910C", 800),
-    "9362": ("910C", 800),
-    "9391": ("910C", 800),
     "9392": ("910C", 800),
+    "9382": ("910C", 752),
+    "9372": ("910C", 626),
+    "9362": ("910C", 562),
     "910b1": ("910B1", 400),
     "910b2": ("910B2", 376),
     "910b3": ("910B3", 313),
     "910b4": ("910B4", 280),
 }
+
+# 芯片级 Board ID -> SKU（NPU Name 取不到时的硬信号）
+BOARD_CHIP = {"b0": "9392", "b1": "9382", "b2": "9372", "b3": "9362"}
 
 
 def soc_chip_key(soc):
@@ -536,15 +546,26 @@ def soc_chip_key(soc):
     return ""
 
 
-def chip_info(soc, product, chips):
-    """推断芯片型号 + 单卡算力：先用 SKU，再退整机产品名，最后看单 die HBM。
+def chip_info(soc, product, chips, npu_name="", board_id=""):
+    """推断芯片型号 + 单卡算力。
 
-    返回 (型号, 算力T, 依据说明)。
+    优先级：npu-smi 的 NPU Name（最准）→ 芯片 Board ID → host-info 的 soc
+    → 整机产品名（A3/A2）→ 单 die HBM 容量。返回 (SKU/型号, 算力T, 依据)。
     """
+    name = (npu_name or "").strip()
+    if name.lower() in SOC_CHIP:
+        sku = name.lower()
+        chip, t = SOC_CHIP[sku]
+        return sku.upper(), t, "npu-smi NPU Name " + name
+    bid = (board_id or "").strip().lower().replace("0x", "")
+    if bid in BOARD_CHIP:
+        sku = BOARD_CHIP[bid]
+        chip, t = SOC_CHIP[sku]
+        return sku, t, "Board ID 0x" + bid
     key = soc_chip_key(soc)
     if key in SOC_CHIP:
-        name, t = SOC_CHIP[key]
-        return name, t, "SKU " + key
+        chip, t = SOC_CHIP[key]
+        return key.upper(), t, "host-info soc " + key
     p = (product or "").upper()
     if "A3" in p:
         return "910C", 800, "整机 " + (product or "").strip()
@@ -566,14 +587,24 @@ def detect_series(npu_model, npu_soc, label):
     型号取不到（机器不可达 / 未返回芯片数据）时按备注前缀 A2/A3/A5 兜底。
     识别不了返回空串（面板归入「全部」）。
     """
-    text = ("%s %s" % (npu_model or "", npu_soc or "")).upper()
-    if "910B" in text:
-        return "A2"
-    if "950" in text:
-        return "A5"
-    if "910C" in text or "ASCEND910" in text or "9382" in text or "9362" in text \
-            or "9391" in text or "9392" in text:
+    model = (npu_model or "").strip().upper()
+    soc = (npu_soc or "").strip().upper()
+    skus = ("9362", "9372", "9382", "9391", "9392")
+    # 1) 芯片 SKU（npu-smi 的 NPU Name）最可靠；host-info 的 soc 可能写错，放在后面
+    if model in skus or "910C" in model:
         return "A3"
+    if model.startswith("910B"):
+        return "A2"
+    if "950" in model:
+        return "A5"
+    # 2) 型号没给出来时再看 soc
+    if any(k in soc for k in skus) or "910C" in soc or "ASCEND910" in soc:
+        return "A3"
+    if "910B" in soc:
+        return "A2"
+    if "950" in soc:
+        return "A5"
+    # 3) 都没命中就按备注前缀兜底
     m = re.match(r"^A([235])(?![0-9A-Za-z])", str(label or "").strip(), re.I)
     return ("A" + m.group(1)) if m else ""
 
@@ -810,6 +841,7 @@ def check_server(ip, label):
         "npu_version": "", "npu_ms": None, "problem": "", "npu_model": "",
         "npu_soc": "", "hw_product": "", "hw_board": "",
         "npu_chip": "", "npu_tflops": 0, "npu_chip_src": "",
+        "npu_name": "", "npu_board_id": "",
         "series": detect_series("", "", label),
         "card_total": 0, "card_idle": 0, "card_busy": 0,
         "chips": [], "npu_procs": [],
@@ -833,23 +865,32 @@ def check_server(ip, label):
     out["npu_version"] = ver
     out["chips"] = chips
 
-    # 芯片型号：优先取 /etc/vaws/host-info.json 的 soc（ascend910_9382 -> 9382），
-    # 取不到再退回整机产品名 / 单 die HBM 推断；最后才用 npu-smi Name 列（Ascend910）。
+    # 芯片型号：以 npu-smi 的 NPU Name（芯片 SKU）为准，Board ID 做硬信号兜底，
+    # 再退 host-info 的 soc、整机产品名、单 die HBM；最后才用 Name 列（Ascend910）。
     out["npu_soc"] = parse_soc(sec.get("S", ""))
     pline = [l.strip() for l in sec.get("P", "").splitlines() if l.strip()]
     out["hw_product"] = pline[0] if pline else ""
     out["hw_board"] = pline[1] if len(pline) > 1 else ""
+    chip_sec = sec.get("C", "")
+    m_name = re.search(r"NPU Name\s*:\s*([A-Za-z0-9_]+)", chip_sec)
+    m_bid = re.search(r"Board ID\s*:\s*(0x[0-9A-Fa-f]+)", chip_sec)
+    out["npu_name"] = m_name.group(1) if m_name else ""
+    out["npu_board_id"] = m_bid.group(1) if m_bid else ""
     out["npu_chip"], out["npu_tflops"], out["npu_chip_src"] = chip_info(
-        out["npu_soc"], out["hw_product"], chips)
-    sku = soc_sku(out["npu_soc"])
-    if sku:
-        out["npu_model"] = sku
+        out["npu_soc"], out["hw_product"], chips,
+        npu_name=out["npu_name"], board_id=out["npu_board_id"])
+    if out["npu_name"]:
+        out["npu_model"] = out["npu_name"]
     elif out["npu_chip"]:
         out["npu_model"] = out["npu_chip"]
     else:
-        names = [c.get("name", "") for c in chips if c.get("name")]
-        if names:
-            out["npu_model"] = max(set(names), key=names.count)
+        sku = soc_sku(out["npu_soc"])
+        if sku:
+            out["npu_model"] = sku
+        else:
+            names = [c.get("name", "") for c in chips if c.get("name")]
+            if names:
+                out["npu_model"] = max(set(names), key=names.count)
     # 平台系列：芯片型号比 label 前缀可靠，拿到型号后精化
     out["series"] = detect_series(out["npu_model"], out["npu_soc"], label)
 
@@ -1465,8 +1506,11 @@ function tileHtml(m){
     } else if (s.npu_model) {
       infoBits.push("NPU " + esc(s.npu_model));
     }
+    const chipTitle = s.npu_chip
+      ? `Ascend910 ${esc(s.npu_chip)}：单卡 FP16 ${s.npu_tflops}T` + (s.npu_chip_src ? `（依据${s.npu_chip_src}）` : "")
+      : "";
     const infoTitle = [
-      s.npu_chip ? `${s.npu_chip}：单卡 FP16 ${s.npu_tflops}T` + (s.npu_chip_src ? `（依据${s.npu_chip_src}）` : "") : "",
+      chipTitle,
       s.npu_soc ? "soc " + s.npu_soc : "",
       s.hw_product || "",
       lbl
@@ -1747,7 +1791,7 @@ function renderServer(s){
   const tip = [
     s.hostname?`主机名 ${s.hostname}`:"",
     s.hw_product?`整机 ${s.hw_product}`:"",
-    s.npu_chip?`${s.npu_chip} · 单卡 FP16 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+s.npu_chip_src+"）":""}`:"",
+    s.npu_chip?`Ascend910 ${s.npu_chip} · 单卡 FP16 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+s.npu_chip_src+"）":""}`:"",
     s.npu_soc?`soc ${s.npu_soc}`:"",
     s.npu_version?`npu-smi ${s.npu_version}`:"",
     s.uptime||"",
