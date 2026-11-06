@@ -59,6 +59,12 @@ SSH_KEY_NAMES = ("id_ed25519", "id_rsa", "id_ecdsa")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
 
+# 持续空闲时间：记录每台机器「从什么时候开始一直全空闲」，落盘以便重启后不丢
+IDLE_FILE = os.path.join(BASE_DIR, "idle_state.json")
+HISTORY_FILE = os.path.join(BASE_DIR, "history.jsonl")
+IDLE_STATE = {}          # ip -> {"since": epoch 秒}
+_IDLE_LOCK = threading.Lock()
+
 # 首次运行时的默认设备（仅一个示例，请在页面「设备管理」里改成你自己的机器）
 DEFAULT_DEVICES = [
     {"ip": "192.168.1.10", "label": "示例设备（请改成你的 NPU 服务器）", "enabled": True},
@@ -833,6 +839,71 @@ def parse_proc_map(text, containers_by_id):
     return result
 
 
+def _load_idle_state():
+    """启动时恢复「持续空闲起点」，文件损坏就当空表。"""
+    try:
+        with open(IDLE_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:  # noqa: BLE001
+        return
+    if not isinstance(raw, dict):
+        return
+    now = time.time()
+    for ip, rec in raw.items():
+        try:
+            since = float(rec["since"] if isinstance(rec, dict) else rec)
+        except Exception:  # noqa: BLE001
+            continue
+        if 0 < since <= now:
+            IDLE_STATE[ip] = {"since": since}
+
+
+def _save_idle_state():
+    """把当前空闲起点写盘（调用方已持锁）。"""
+    tmp = IDLE_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(IDLE_STATE, f, ensure_ascii=False)
+        os.replace(tmp, IDLE_FILE)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _append_history(rec):
+    """追加一条状态变化记录（时间序列，供后续统计最长/累计空闲用）。"""
+    try:
+        with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def note_idle(ip, idle, now=None, cards=0, busy=0):
+    """记录一台机器是否处于全空闲，返回 (已空闲秒数, 起点 epoch)。
+
+    空闲：本次观测到全部卡都没有进程；一旦观测到被占用或连不上，就清掉记录。
+    起点落盘在 idle_state.json（重启继续累加），状态变化追加到 history.jsonl。
+    """
+    now = now or time.time()
+    with _IDLE_LOCK:
+        cur = IDLE_STATE.get(ip)
+        if not idle:
+            if cur is not None:
+                IDLE_STATE.pop(ip, None)
+                _save_idle_state()
+                _append_history({"t": round(now, 1), "ip": ip, "st": "busy",
+                                 "cards": cards, "busy": busy})
+            return None, None
+        if cur is None:
+            IDLE_STATE[ip] = {"since": now}
+            _save_idle_state()
+            _append_history({"t": round(now, 1), "ip": ip, "st": "idle",
+                             "cards": cards, "busy": busy})
+            return 0.0, now
+        since = cur.get("since", now)
+        return max(0.0, now - since), since
+
+
 def check_server(ip, label):
     t0 = time.time()
     out = {
@@ -844,6 +915,7 @@ def check_server(ip, label):
         "npu_name": "", "npu_board_id": "",
         "series": detect_series("", "", label),
         "card_total": 0, "card_idle": 0, "card_busy": 0,
+        "idle_seconds": None, "idle_since": None,
         "chips": [], "npu_procs": [],
         "containers_running": [], "containers_exited": [],
         "docker_error": "", "duration_ms": 0,
@@ -853,6 +925,8 @@ def check_server(ip, label):
     if not ok or "@@H" not in stdout:
         out["error"] = friendly_ssh_error(stderr)
         out["duration_ms"] = int((time.time() - t0) * 1000)
+        # 连不上就无法确认是否空闲：清掉空闲起点，避免恢复后显示成一直空着
+        note_idle(ip, False)
         return out
 
     sec = split_sections(stdout)
@@ -937,6 +1011,11 @@ def check_server(ip, label):
     out["card_total"] = len(npu_ids)
     out["card_busy"] = len([n for n in npu_ids if n in busy_ids])
     out["card_idle"] = out["card_total"] - out["card_busy"]
+
+    # 持续空闲时间：全部卡都空着才算空闲，一起点由面板持续跟踪（落盘，重启不丢）
+    all_idle = out["card_total"] > 0 and out["card_busy"] == 0
+    out["idle_seconds"], out["idle_since"] = note_idle(
+        ip, all_idle, cards=out["card_total"], busy=out["card_busy"])
 
     # 机器异常判定：npu-smi 超 20s 或压根没输出
     if npu_ms is not None and npu_ms > NPU_SLOW_MS:
@@ -1173,6 +1252,22 @@ PAGE = r"""<!DOCTYPE html>
   .tile.few{box-shadow:inset 0 0 0 1px rgba(240,136,62,.35)}
   .tile .t-lb{font-size:11px;color:var(--dim)}
   .tile .t-prob{font-size:11px;color:var(--crit);margin-top:5px}
+  /* 右下角：持续空闲时长（颜色随时长加深：灰→绿→青→蓝→金） */
+  .tile.has-idle{padding-bottom:24px}
+  .tile .t-idle{position:absolute;right:10px;bottom:6px;font-size:10.5px;
+                font-family:var(--mono);letter-spacing:.2px;white-space:nowrap;
+                opacity:.9;cursor:help}
+  .tile .t-idle.i1{color:#6e7681}
+  .tile .t-idle.i2{color:#3fb950}
+  .tile .t-idle.i3{color:#2dd4bf}
+  .tile .t-idle.i4{color:#58a6ff}
+  .tile .t-idle.i5{color:#e3b341;font-weight:600}
+  /* 详情卡片里的同一指标（沿用磁贴配色） */
+  .t-idle-detail.i1{color:#6e7681}
+  .t-idle-detail.i2{color:#3fb950}
+  .t-idle-detail.i3{color:#2dd4bf}
+  .t-idle-detail.i4{color:#58a6ff}
+  .t-idle-detail.i5{color:#e3b341;font-weight:600}
   /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
   .tile.mine{box-shadow:0 0 0 1px rgba(63,185,80,.55),0 0 14px rgba(63,185,80,.16)}
   .tile .t-mine{margin-top:6px;font-size:10px;color:#6ee787;
@@ -1485,6 +1580,33 @@ const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
 // 这批机器的标准卡数：少一张就标橙，提示"卡少了"
 const CARD_STD = 8;
 
+// 持续空闲时长：紧凑格式（3d5h / 7h12m / 25m / 40s）+ 颜色随时长加深
+function fmtIdle(sec){
+  if(sec==null) return "";
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60);
+  if(d > 0) return d + "d" + h + "h";
+  if(h > 0) return h + "h" + m + "m";
+  if(m > 0) return m + "m";
+  return s + "s";
+}
+// 越久越"值得用"：10分钟灰 → 1小时绿 → 6小时青 → 24小时蓝 → 更久金
+function idleCls(sec){
+  if(sec < 600) return "i1";
+  if(sec < 3600) return "i2";
+  if(sec < 21600) return "i3";
+  if(sec < 86400) return "i4";
+  return "i5";
+}
+function idleBadgeHtml(s){
+  if(!s || !s.ok || s.idle_seconds == null) return "";
+  const since = s.idle_since ? new Date(s.idle_since*1000).toLocaleString() : "";
+  const tip = `已连续空闲 ${fmtIdle(s.idle_seconds)}` +
+              (since ? `（自 ${since} 起）` : "") +
+              `，期间 ${s.card_total} 张卡都没有进程`;
+  return `<div class="t-idle ${idleCls(s.idle_seconds)}" title="${esc(tip)}">空闲 ${fmtIdle(s.idle_seconds)}</div>`;
+}
+
 function tileHtml(m){
     const s = STATE[m.ip];
     if(!s){
@@ -1557,7 +1679,8 @@ function tileHtml(m){
         mineLine = `<div class="t-mine" title="我的进程 ${myProcs.length} 个（非容器）">★ 我的进程 ${myProcs.length} 个</div>`;
       }
     }
-    return `<div class="tile ${cls}${fewCards?" few":""}" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
+    const idleBadge = idleBadgeHtml(s);
+    return `<div class="tile ${cls}${fewCards?" few":""}${idleBadge?" has-idle":""}" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
       <button class="tile-refresh${REFRESHING.has(m.ip)?" spinning":""}" onclick="event.stopPropagation();checkOne('${esc(m.ip)}')" title="只重新检查这台机器">⟳</button>
       <div class="t-ip mono">${esc(s.ip)}</div>
       ${infoLine}
@@ -1565,6 +1688,7 @@ function tileHtml(m){
       ${topLine}
       ${mineLine}
       ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
+      ${idleBadge}
     </div>`;
 }
 
@@ -1769,7 +1893,7 @@ function renderServer(s){
     });
     const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
     body = `<div class="cbody">
-      <div class="sec-title">芯片状态（${s.card_total||0} 卡 / ${s.chips.length} die）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}</div>
+      <div class="sec-title">芯片状态（${s.card_total||0} 卡 / ${s.chips.length} die）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}${s.idle_seconds!=null?`<span class="tag mono t-idle-detail ${idleCls(s.idle_seconds)}" style="margin-left:8px" title="自 ${s.idle_since?new Date(s.idle_since*1000).toLocaleString():"?"} 起全部卡无进程">已空闲 ${fmtIdle(s.idle_seconds)}</span>`:""}</div>
       <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
       <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
       ${procGroups(s.npu_procs)}
@@ -3244,6 +3368,7 @@ def _single_instance_mutex(port):
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
     url = "http://127.0.0.1:%d/" % port
+    _load_idle_state()
     if not _single_instance_mutex(port):
         print("already running -> %s" % url)
         if sys.stdout is None:   # pythonw 无窗口：把面板打开后安静退出

@@ -5,6 +5,11 @@ devices.json.*.bak
 npu_dashboard_devices.json
 *.local.json
 
+# 面板运行期统计（持续空闲起点 / 状态变化流水，按机器记录，勿提交）
+idle_state.json
+idle_state.json.tmp
+history.jsonl
+
 # 本机勘察输出（含机器信息）
 recon_*.txt
 
