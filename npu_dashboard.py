@@ -63,6 +63,7 @@ DEVICES_FILE = os.path.join(BASE_DIR, "devices.json")
 IDLE_FILE = os.path.join(BASE_DIR, "idle_state.json")
 HISTORY_FILE = os.path.join(BASE_DIR, "history.jsonl")
 IDLE_STATE = {}          # ip -> {"since": epoch 秒}
+LAST_STATE = {}          # ip -> 最近一次检查到的占用快照（含「我的」卡数）
 _IDLE_LOCK = threading.Lock()
 
 # 首次运行时的默认设备（仅一个示例，请在页面「设备管理」里改成你自己的机器）
@@ -151,6 +152,8 @@ def idle_stats(hours=24, now=None):
 
     labels = {d["ip"]: d.get("label", "") for d in load_devices()}
     chips = {d["ip"]: d.get("group", "") for d in load_devices()}
+    with _IDLE_LOCK:
+        live = {ip: dict(v) for ip, v in LAST_STATE.items()}
     out = []
     for ip, d in per.items():
         events = d.get("events", [])
@@ -181,6 +184,7 @@ def idle_stats(hours=24, now=None):
                 max_idle = max(max_idle, span)
         elif cur_state is None:
             continue
+        last = live.get(ip, {})
         out.append({
             "ip": ip,
             "label": labels.get(ip, ""),
@@ -192,6 +196,10 @@ def idle_stats(hours=24, now=None):
             "observed_seconds": round(observed),
             "idle_ratio": round(idle_total / observed, 4) if observed > 0 else None,
             "last_busy_at": last_busy,
+            "self_cards": last.get("self", 0),
+            "others_cards": last.get("others", 0),
+            "self_at": last.get("t"),
+            "card_total": last.get("cards", 0),
         })
     out.sort(key=lambda x: (-(x["max_idle_seconds"] or 0), -(x["idle_seconds"] or 0)))
     return {"generated_at": now, "window_hours": hours,
@@ -982,10 +990,10 @@ def _append_history(rec):
         pass
 
 
-def note_idle(ip, idle, now=None, cards=0, busy=0):
+def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0):
     """记录一台机器是否处于全空闲，返回 (已空闲秒数, 起点 epoch)。
 
-    空闲：本次观测到全部卡都没有进程；一旦观测到被占用或连不上，就清掉记录。
+    空闲：本次观测到没有「别人」的进程占卡；自己的进程不算（self_cards 只做展示）。
     起点落盘在 idle_state.json（重启继续累加），状态变化追加到 history.jsonl。
     """
     now = now or time.time()
@@ -996,16 +1004,24 @@ def note_idle(ip, idle, now=None, cards=0, busy=0):
                 IDLE_STATE.pop(ip, None)
                 _save_idle_state()
                 _append_history({"t": round(now, 1), "ip": ip, "st": "busy",
-                                 "cards": cards, "busy": busy})
+                                 "cards": cards, "busy": busy, "self": self_cards})
             return None, None
         if cur is None:
             IDLE_STATE[ip] = {"since": now}
             _save_idle_state()
             _append_history({"t": round(now, 1), "ip": ip, "st": "idle",
-                             "cards": cards, "busy": busy})
+                             "cards": cards, "busy": busy, "self": self_cards})
             return 0.0, now
         since = cur.get("since", now)
         return max(0.0, now - since), since
+
+
+def record_state(ip, card_total, card_busy, self_cards, other_busy, now=None):
+    """记住最近一次检查到的占用快照，供空闲排行显示「我的占用」等实时信息。"""
+    with _IDLE_LOCK:
+        LAST_STATE[ip] = {"t": now or time.time(), "cards": card_total,
+                          "busy": card_busy, "self": self_cards,
+                          "others": other_busy}
 
 
 def check_server(ip, label):
@@ -1126,8 +1142,11 @@ def check_server(ip, label):
 
     # 持续空闲时间：没被「别人」占住就算空闲（自己在跑不影响），起点落盘、重启不丢
     free_for_others = out["card_total"] > 0 and out["other_busy"] == 0
+    record_state(ip, out["card_total"], out["card_busy"],
+                 out["self_cards"], out["other_busy"])
     out["idle_seconds"], out["idle_since"] = note_idle(
-        ip, free_for_others, cards=out["card_total"], busy=out["other_busy"])
+        ip, free_for_others, cards=out["card_total"], busy=out["other_busy"],
+        self_cards=out["self_cards"])
 
     # 机器异常判定：npu-smi 超 20s 或压根没输出
     if npu_ms is not None and npu_ms > NPU_SLOW_MS:
@@ -1380,6 +1399,8 @@ PAGE = r"""<!DOCTYPE html>
   .t-idle-detail.i3{color:#2dd4bf}
   .t-idle-detail.i4{color:#58a6ff}
   .t-idle-detail.i5{color:#e3b341;font-weight:600}
+  /* 空闲排行里的「我的占用」 */
+  .hist-mine{color:#6ee787;font-size:11px;white-space:nowrap;cursor:help}
   /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
   .tile.mine{box-shadow:0 0 0 1px rgba(63,185,80,.55),0 0 14px rgba(63,185,80,.16)}
   .tile .t-mine{margin-top:6px;font-size:10px;color:#6ee787;
@@ -1662,13 +1683,14 @@ PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="mbody">
       <div class="muted" style="margin-bottom:10px;font-size:12px">
-        按「全部卡都没有进程」判定空闲，数据来自面板自己的巡检流水（<span class="mono">history.jsonl</span>）。
-        <span id="hist-time"></span>
+        按「<b>没有别人的进程</b>占卡」判定空闲，自己的占用不算；<span class="hist-mine">★ N 卡</span> 表示你自己正在用几张。
+        数据来自面板自己的巡检流水（<span class="mono">history.jsonl</span>）。<span id="hist-time"></span>
       </div>
       <div id="hist-body"><div class="loading">加载中…</div></div>
     </div>
     <div class="mfoot">
       最长连续空闲 = 窗口内连续不被打断的空闲时长；空闲率 = 窗口内空闲时间 / 该机被观测到的时间。<br>
+      ★ 我的占用来自最近一次检查（只在你打开页面巡检过该机时才有），钥匙图标旁的卡数不影响空闲计时。<br>
       面板启动后才开始积累，刚开始看数字会偏小。
     </div>
   </div>
@@ -2778,6 +2800,17 @@ function histStateCell(r){
   if(r.state === "busy") return `<span class="dot full"></span>占用`;
   return `<span class="dot off"></span>未知`;
 }
+// 「我的占用」：星标 + 卡数；有别人在占时一并说明，便于判断能不能直接用
+function histMineCell(r){
+  if(!r.self_cards) return `<span class="muted">-</span>`;
+  const when = r.self_at ? new Date(r.self_at*1000).toLocaleString() : "";
+  const tip = `你自己在用 ${r.self_cards} 张卡` +
+              (r.card_total ? `（共 ${r.card_total} 张）` : "") +
+              (r.others_cards ? `，另外别人还占 ${r.others_cards} 张` : "，别人没占") +
+              (when ? `；最后一次检查 ${when}` : "") +
+              `。自己的占用不影响空闲计时`;
+  return `<span class="hist-mine" title="${esc(tip)}">★ ${r.self_cards} 卡</span>`;
+}
 async function loadHistory(){
   const box = document.getElementById("hist-body");
   const hours = document.getElementById("hist-hours").value;
@@ -2794,6 +2827,7 @@ async function loadHistory(){
       <td class="mono">${esc(r.ip)}</td>
       <td class="muted">${esc(r.label||"")}</td>
       <td>${histStateCell(r)}</td>
+      <td>${histMineCell(r)}</td>
       <td class="mono">${r.current_idle!=null?`<b class="t-idle-detail ${idleCls(r.current_idle)}">${fmtIdle(r.current_idle)}</b>`:"-"}</td>
       <td class="mono">${r.max_idle_seconds!=null?fmtIdle(r.max_idle_seconds):"-"}</td>
       <td class="mono">${r.idle_seconds!=null?fmtIdle(r.idle_seconds):"-"}</td>
@@ -2801,7 +2835,7 @@ async function loadHistory(){
       <td class="muted mono">${r.last_busy_at?new Date(r.last_busy_at*1000).toLocaleString():"-"}</td>
     </tr>`).join("");
     box.innerHTML = `<table><thead><tr>
-      <th>IP</th><th>备注</th><th>当前</th><th>当前连续空闲</th>
+      <th>IP</th><th>备注</th><th>当前</th><th>我的占用</th><th>当前连续空闲</th>
       <th>最长连续空闲</th><th>累计空闲</th><th>空闲率</th><th>最近被占用</th>
       </tr></thead><tbody>${rows}</tbody></table>`;
   }catch(e){
