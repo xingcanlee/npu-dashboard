@@ -94,6 +94,110 @@ def _read_store():
     return {}
 
 
+def mine_keywords():
+    """「我的关键词」列表（逗号/空格/分号/顿号分隔），用于区分自己和他人的占用。"""
+    raw = str(load_settings().get("mine_key", "") or "")
+    return [k for k in re.split(r"[\s,，;；、]+", raw) if k]
+
+
+def _is_mine_proc(proc, keys):
+    """进程的容器名或进程名里包含任一关键词，就算「我的」。"""
+    if not keys:
+        return False
+    text = "%s %s" % (proc.get("container", ""), proc.get("name", ""))
+    return any(k in text for k in keys)
+
+
+def _read_history(max_lines=200000):
+    """读状态变化流水；文件不存在或行损坏就跳过。"""
+    recs = []
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(r, dict) and "t" in r and "ip" in r:
+                    recs.append(r)
+                if len(recs) >= max_lines:
+                    break
+    except Exception:  # noqa: BLE001
+        return []
+    recs.sort(key=lambda r: r["t"])
+    return recs
+
+
+def idle_stats(hours=24, now=None):
+    """按 history.jsonl 汇总每台机器的空闲情况。
+
+    统计窗口内：累计空闲时长、最长连续空闲、空闲率、最近一次被占用时间。
+    空闲率 = 窗口内被观测到空闲的时间 / 窗口内被观测到的时间（必须在窗口内有过记录）。
+    """
+    now = now or time.time()
+    start = now - hours * 3600.0
+    recs = _read_history()
+    per = {}
+    for r in recs:
+        if r["t"] < start:
+            # 窗口之前的最后一条状态决定窗口起点时的状态
+            per.setdefault(r["ip"], {})["before"] = r.get("st")
+            continue
+        d = per.setdefault(r["ip"], {})
+        d.setdefault("events", []).append(r)
+
+    labels = {d["ip"]: d.get("label", "") for d in load_devices()}
+    chips = {d["ip"]: d.get("group", "") for d in load_devices()}
+    out = []
+    for ip, d in per.items():
+        events = d.get("events", [])
+        cur_state, cur_since = d.get("before"), None
+        # 起点：窗口开始（沿用窗口前状态）或第一条事件
+        seg_start = start if d.get("before") else (events[0]["t"] if events else None)
+        idle_total = 0.0
+        max_idle = 0.0
+        last_busy = None
+        observed = 0.0
+        for ev in events:
+            t = ev["t"]
+            if seg_start is not None and t > seg_start:
+                span = t - seg_start
+                observed += span
+                if cur_state == "idle":
+                    idle_total += span
+                    max_idle = max(max_idle, span)
+            if ev.get("st") == "busy":
+                last_busy = t
+            cur_state, cur_since, seg_start = ev.get("st"), t, t
+        # 收尾：当前状态延续到 now
+        if seg_start is not None and now > seg_start:
+            span = now - seg_start
+            observed += span
+            if cur_state == "idle":
+                idle_total += span
+                max_idle = max(max_idle, span)
+        elif cur_state is None:
+            continue
+        out.append({
+            "ip": ip,
+            "label": labels.get(ip, ""),
+            "group": chips.get(ip, ""),
+            "state": cur_state or "unknown",
+            "current_idle": (now - seg_start) if (cur_state == "idle" and seg_start) else None,
+            "idle_seconds": round(idle_total),
+            "max_idle_seconds": round(max_idle),
+            "observed_seconds": round(observed),
+            "idle_ratio": round(idle_total / observed, 4) if observed > 0 else None,
+            "last_busy_at": last_busy,
+        })
+    out.sort(key=lambda x: (-(x["max_idle_seconds"] or 0), -(x["idle_seconds"] or 0)))
+    return {"generated_at": now, "window_hours": hours,
+            "events": len(recs), "machines": out}
+
+
 def load_devices():
     """读取设备清单；文件不存在时用默认清单初始化。"""
     if not os.path.exists(DEVICES_FILE) and not os.path.exists(_devices_fallback()):
@@ -916,6 +1020,7 @@ def check_server(ip, label):
         "series": detect_series("", "", label),
         "card_total": 0, "card_idle": 0, "card_busy": 0,
         "idle_seconds": None, "idle_since": None,
+        "self_cards": 0, "other_busy": 0,
         "chips": [], "npu_procs": [],
         "containers_running": [], "containers_exited": [],
         "docker_error": "", "duration_ms": 0,
@@ -1012,10 +1117,17 @@ def check_server(ip, label):
     out["card_busy"] = len([n for n in npu_ids if n in busy_ids])
     out["card_idle"] = out["card_total"] - out["card_busy"]
 
-    # 持续空闲时间：全部卡都空着才算空闲，一起点由面板持续跟踪（落盘，重启不丢）
-    all_idle = out["card_total"] > 0 and out["card_busy"] == 0
+    # 统计「持续空闲」时只算别人的占用：自己关键词命中的进程不算把卡占住
+    mine_keys = mine_keywords()
+    my_procs = [p for p in procs if _is_mine_proc(p, mine_keys)]
+    other_ids = {p["npu"] for p in procs if not _is_mine_proc(p, mine_keys)}
+    out["self_cards"] = len([n for n in npu_ids if n in {p["npu"] for p in my_procs}])
+    out["other_busy"] = len([n for n in npu_ids if n in other_ids])
+
+    # 持续空闲时间：没被「别人」占住就算空闲（自己在跑不影响），起点落盘、重启不丢
+    free_for_others = out["card_total"] > 0 and out["other_busy"] == 0
     out["idle_seconds"], out["idle_since"] = note_idle(
-        ip, all_idle, cards=out["card_total"], busy=out["card_busy"])
+        ip, free_for_others, cards=out["card_total"], busy=out["other_busy"])
 
     # 机器异常判定：npu-smi 超 20s 或压根没输出
     if npu_ms is not None and npu_ms > NPU_SLOW_MS:
@@ -1431,6 +1543,7 @@ PAGE = r"""<!DOCTYPE html>
   <button id="ipbtn" class="ghost" onclick="sortByIp()" title="按 IP 段数字顺序重新排列全部机器（同网段自动聚拢），顺序会保存">按 IP 整理</button>
   <button id="devbtn" class="ghost" onclick="openDevices()">设备管理</button>
   <button id="meshbtn" class="ghost" onclick="openMesh()">设备互通检查</button>
+  <button id="histbtn" class="ghost" onclick="openHistory()" title="按持续空闲时长给机器排序（只统计别人的占用）">空闲排行</button>
 </header>
 <nav id="toc" title="设备目录：点击快速跳转到对应机器">
   <div class="toc-title">设备目录</div>
@@ -1533,6 +1646,34 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div class="overlay" id="hist-overlay">
+  <div class="modal" style="max-width:1000px">
+    <div class="mhead">
+      <h2>空闲排行</h2>
+      <span class="spacer"></span>
+      <select id="hist-hours" onchange="loadHistory()" title="统计窗口">
+        <option value="6">近 6 小时</option>
+        <option value="24" selected>近 24 小时</option>
+        <option value="72">近 3 天</option>
+        <option value="168">近 7 天</option>
+      </select>
+      <button id="hist-runbtn" class="mini ghost" onclick="loadHistory()">刷新</button>
+      <button class="mini ghost" onclick="closeHistory()">关闭</button>
+    </div>
+    <div class="mbody">
+      <div class="muted" style="margin-bottom:10px;font-size:12px">
+        按「全部卡都没有进程」判定空闲，数据来自面板自己的巡检流水（<span class="mono">history.jsonl</span>）。
+        <span id="hist-time"></span>
+      </div>
+      <div id="hist-body"><div class="loading">加载中…</div></div>
+    </div>
+    <div class="mfoot">
+      最长连续空闲 = 窗口内连续不被打断的空闲时长；空闲率 = 窗口内空闲时间 / 该机被观测到的时间。<br>
+      面板启动后才开始积累，刚开始看数字会偏小。
+    </div>
+  </div>
+</div>
+
 <script>
 function esc(s){return (s==null?"":String(s)).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));}
 
@@ -1601,9 +1742,10 @@ function idleCls(sec){
 function idleBadgeHtml(s){
   if(!s || !s.ok || s.idle_seconds == null) return "";
   const since = s.idle_since ? new Date(s.idle_since*1000).toLocaleString() : "";
+  const mineBit = s.self_cards ? `；你自己在用 ${s.self_cards} 张卡，不计入` : "";
   const tip = `已连续空闲 ${fmtIdle(s.idle_seconds)}` +
               (since ? `（自 ${since} 起）` : "") +
-              `，期间 ${s.card_total} 张卡都没有进程`;
+              `：这段时间没有别人的进程占卡（共 ${s.card_total} 张）${mineBit}`;
   return `<div class="t-idle ${idleCls(s.idle_seconds)}" title="${esc(tip)}">空闲 ${fmtIdle(s.idle_seconds)}</div>`;
 }
 
@@ -1893,7 +2035,7 @@ function renderServer(s){
     });
     const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
     body = `<div class="cbody">
-      <div class="sec-title">芯片状态（${s.card_total||0} 卡 / ${s.chips.length} die）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}${s.idle_seconds!=null?`<span class="tag mono t-idle-detail ${idleCls(s.idle_seconds)}" style="margin-left:8px" title="自 ${s.idle_since?new Date(s.idle_since*1000).toLocaleString():"?"} 起全部卡无进程">已空闲 ${fmtIdle(s.idle_seconds)}</span>`:""}</div>
+      <div class="sec-title">芯片状态（${s.card_total||0} 卡 / ${s.chips.length} die）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}${s.idle_seconds!=null?`<span class="tag mono t-idle-detail ${idleCls(s.idle_seconds)}" style="margin-left:8px" title="自 ${s.idle_since?new Date(s.idle_since*1000).toLocaleString():"?"} 起没有别人的进程占卡${s.self_cards?`（你自己在用 ${s.self_cards} 张，不计入）`:""}">已空闲 ${fmtIdle(s.idle_seconds)}</span>`:""}</div>
       <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
       <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
       ${procGroups(s.npu_procs)}
@@ -2624,6 +2766,49 @@ function openMesh(){
 }
 function closeMesh(){ document.getElementById("mesh-overlay").classList.remove("show"); }
 
+// ---------------- 空闲排行（按面板自己积累的历史流水统计） ----------------
+function openHistory(){
+  document.getElementById("hist-overlay").classList.add("show");
+  loadHistory();
+}
+function closeHistory(){ document.getElementById("hist-overlay").classList.remove("show"); }
+
+function histStateCell(r){
+  if(r.state === "idle") return `<span class="dot on"></span>空闲`;
+  if(r.state === "busy") return `<span class="dot full"></span>占用`;
+  return `<span class="dot off"></span>未知`;
+}
+async function loadHistory(){
+  const box = document.getElementById("hist-body");
+  const hours = document.getElementById("hist-hours").value;
+  box.innerHTML = '<div class="loading">加载中…</div>';
+  try{
+    const j = await (await fetch("/api/history?hours="+encodeURIComponent(hours),{cache:"no-store"})).json();
+    const t = document.getElementById("hist-time");
+    if(t) t.textContent = "统计于 " + new Date(j.generated_at*1000).toLocaleString() + " · 事件 " + j.events + " 条";
+    if(!(j.machines||[]).length){
+      box.innerHTML = '<div class="muted">还没有历史数据。面板每小时都在记录，跑一段时间后再来看。</div>';
+      return;
+    }
+    const rows = j.machines.map(r=>`<tr>
+      <td class="mono">${esc(r.ip)}</td>
+      <td class="muted">${esc(r.label||"")}</td>
+      <td>${histStateCell(r)}</td>
+      <td class="mono">${r.current_idle!=null?`<b class="t-idle-detail ${idleCls(r.current_idle)}">${fmtIdle(r.current_idle)}</b>`:"-"}</td>
+      <td class="mono">${r.max_idle_seconds!=null?fmtIdle(r.max_idle_seconds):"-"}</td>
+      <td class="mono">${r.idle_seconds!=null?fmtIdle(r.idle_seconds):"-"}</td>
+      <td class="mono">${r.idle_ratio!=null?(r.idle_ratio*100).toFixed(0)+"%":"-"}</td>
+      <td class="muted mono">${r.last_busy_at?new Date(r.last_busy_at*1000).toLocaleString():"-"}</td>
+    </tr>`).join("");
+    box.innerHTML = `<table><thead><tr>
+      <th>IP</th><th>备注</th><th>当前</th><th>当前连续空闲</th>
+      <th>最长连续空闲</th><th>累计空闲</th><th>空闲率</th><th>最近被占用</th>
+      </tr></thead><tbody>${rows}</tbody></table>`;
+  }catch(e){
+    box.innerHTML = '<div class="err">加载失败：'+esc(e)+'</div>';
+  }
+}
+
 function meshCell(srcIp, dstIp){
   if(srcIp===dstIp) return `<td class="mesh-diag" title="本机">·</td>`;
   const row = MESH[srcIp];
@@ -2827,7 +3012,10 @@ async function sortByIp(){
   ov.addEventListener("click", e=>{ if(e.target===ov) closeDevices(); });
   const mov = document.getElementById("mesh-overlay");
   if(mov) mov.addEventListener("click", e=>{ if(e.target===mov) closeMesh(); });
+  const hov = document.getElementById("hist-overlay");
+  if(hov) hov.addEventListener("click", e=>{ if(e.target===hov) closeHistory(); });
   document.addEventListener("keydown", e=>{
+    if(e.key==="Escape"){ closeDevices(); closeMesh(); closeHistory(); }
     if(e.key==="Escape"){ closeDevices(); closeMesh(); }
   });
   try{
@@ -3081,6 +3269,15 @@ class Handler(BaseHTTPRequestHandler):
                                       "docker_error": "", "duration_ms": 0}}
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        elif path == "/api/history":
+            qs = parse_qs(parsed.query)
+            try:
+                hours = float((qs.get("hours") or ["24"])[0])
+            except (TypeError, ValueError):
+                hours = 24.0
+            hours = max(0.5, min(hours, 24 * 30))
+            self._send(200, "application/json; charset=utf-8",
+                       json.dumps(idle_stats(hours), ensure_ascii=False).encode("utf-8"))
         elif path == "/api/mesh":
             qs = parse_qs(parsed.query)
             ip = (qs.get("ip") or [""])[0]
