@@ -3024,6 +3024,8 @@ async function sortByIp(){
   }catch(e){}
   scheduleAuto(false);
   check();
+  // 深链接：?hist=1 直接打开空闲排行
+  if(new URLSearchParams(location.search).get("hist")) openHistory();
 })();
 
 </script>
