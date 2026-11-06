@@ -132,7 +132,7 @@ def _read_history(max_lines=200000):
     return recs
 
 
-def idle_stats(hours=24, now=None):
+def idle_stats(hours=168, now=None):
     """按 history.jsonl 汇总每台机器的空闲情况。
 
     统计窗口内：累计空闲时长、最长连续空闲、空闲率、最近一次被占用时间。
@@ -1674,9 +1674,9 @@ PAGE = r"""<!DOCTYPE html>
       <span class="spacer"></span>
       <select id="hist-hours" onchange="loadHistory()" title="统计窗口">
         <option value="6">近 6 小时</option>
-        <option value="24" selected>近 24 小时</option>
+        <option value="24">近 24 小时</option>
         <option value="72">近 3 天</option>
-        <option value="168">近 7 天</option>
+        <option value="168" selected>近 7 天</option>
       </select>
       <button id="hist-runbtn" class="mini ghost" onclick="loadHistory()">刷新</button>
       <button class="mini ghost" onclick="closeHistory()">关闭</button>
@@ -3308,9 +3308,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/history":
             qs = parse_qs(parsed.query)
             try:
-                hours = float((qs.get("hours") or ["24"])[0])
+                hours = float((qs.get("hours") or ["168"])[0])
             except (TypeError, ValueError):
-                hours = 24.0
+                hours = 168.0
             hours = max(0.5, min(hours, 24 * 30))
             self._send(200, "application/json; charset=utf-8",
                        json.dumps(idle_stats(hours), ensure_ascii=False).encode("utf-8"))
