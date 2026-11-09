@@ -163,6 +163,7 @@ def idle_stats(hours=168, now=None):
         idle_total = 0.0
         max_idle = 0.0
         last_busy = None
+        last_who = None
         observed = 0.0
         for ev in events:
             t = ev["t"]
@@ -174,6 +175,8 @@ def idle_stats(hours=168, now=None):
                     max_idle = max(max_idle, span)
             if ev.get("st") == "busy":
                 last_busy = t
+                if ev.get("who"):
+                    last_who = {"t": t, "names": ev["who"]}
             cur_state, cur_since, seg_start = ev.get("st"), t, t
         # 收尾：当前状态延续到 now
         if seg_start is not None and now > seg_start:
@@ -185,6 +188,8 @@ def idle_stats(hours=168, now=None):
         elif cur_state is None:
             continue
         last = live.get(ip, {})
+        # 上次占卡的容器：优先用最近一次巡检观测到的（重启后也有），否则用流水里的记录兜底
+        hist_who = last.get("last_who") or last_who
         out.append({
             "ip": ip,
             "label": labels.get(ip, ""),
@@ -196,6 +201,8 @@ def idle_stats(hours=168, now=None):
             "observed_seconds": round(observed),
             "idle_ratio": round(idle_total / observed, 4) if observed > 0 else None,
             "last_busy_at": last_busy,
+            "last_containers": (hist_who or {}).get("names", []),
+            "last_containers_at": (hist_who or {}).get("t"),
             "now_containers": last.get("containers", []),
             "self_cards": last.get("self", 0),
             "others_cards": last.get("others", 0),
@@ -991,11 +998,12 @@ def _append_history(rec):
         pass
 
 
-def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0):
+def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0, who=None):
     """记录一台机器是否处于全空闲，返回 (已空闲秒数, 起点 epoch)。
 
     空闲：本次观测到没有「别人」的进程占卡；自己的进程不算（self_cards 只做展示）。
-    起点落盘在 idle_state.json（重启继续累加），状态变化追加到 history.jsonl。
+    起点落盘在 idle_state.json（重启继续累加），状态变化追加到 history.jsonl；
+    who = 这次把卡占住的容器名，排行里用来回答「上次是谁在用」。
     """
     now = now or time.time()
     with _IDLE_LOCK:
@@ -1005,7 +1013,8 @@ def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0):
                 IDLE_STATE.pop(ip, None)
                 _save_idle_state()
                 _append_history({"t": round(now, 1), "ip": ip, "st": "busy",
-                                 "cards": cards, "busy": busy, "self": self_cards})
+                                 "cards": cards, "busy": busy, "self": self_cards,
+                                 "who": (who or [])[:6]})
             return None, None
         if cur is None:
             IDLE_STATE[ip] = {"since": now}
@@ -1019,12 +1028,22 @@ def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0):
 
 def record_state(ip, card_total, card_busy, self_cards, other_busy,
                  containers=None, now=None):
-    """记住最近一次检查到的占用快照，供空闲排行显示「我的占用」「当前容器」等实时信息。"""
+    """记住最近一次检查到的占用快照，供空闲排行显示「我的占用」「上次容器」等实时信息。
+
+    containers 只传「别人」的容器名：非空就更新 last_who（这台的卡正在被谁用），
+    空了也不清，这样机器空下来以后还能看到上次是谁在跑。
+    """
+    now = now or time.time()
     with _IDLE_LOCK:
-        LAST_STATE[ip] = {"t": now or time.time(), "cards": card_total,
+        prev = LAST_STATE.get(ip, {})
+        last_who = prev.get("last_who")
+        if containers:
+            last_who = {"t": now, "names": list(containers)[:6]}
+        LAST_STATE[ip] = {"t": now, "cards": card_total,
                           "busy": card_busy, "self": self_cards,
                           "others": other_busy,
-                          "containers": (containers or [])[:8]}
+                          "containers": (containers or [])[:8],
+                          "last_who": last_who}
 
 
 def check_server(ip, label):
@@ -1157,7 +1176,7 @@ def check_server(ip, label):
                  out["self_cards"], out["other_busy"], containers=other_names)
     out["idle_seconds"], out["idle_since"] = note_idle(
         ip, free_for_others, cards=out["card_total"], busy=out["other_busy"],
-        self_cards=out["self_cards"])
+        self_cards=out["self_cards"], who=other_names)
     out["other_containers"] = other_names
 
     # 机器异常判定：npu-smi 超 20s 或压根没输出
@@ -1419,9 +1438,10 @@ PAGE = r"""<!DOCTYPE html>
   th.sortable.active{color:var(--acc)}
   th .sort-ind{font-size:9px;margin-left:2px;opacity:.85}
   /* 当前占卡容器名 */
-  .hist-cont{font-family:var(--mono);font-size:11px;color:#c9d1d9;cursor:help;
+  .hist-cont{font-family:var(--mono);font-size:11px;color:#8b949e;cursor:help;
              display:inline-block;max-width:230px;overflow:hidden;
              text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+  .hist-cont.live{color:#e3b341}
   /* 顶上小卡片：本机跑着「我的」容器时高亮并标出容器名 */
   .tile.mine{box-shadow:0 0 0 1px rgba(63,185,80,.55),0 0 14px rgba(63,185,80,.16)}
   .tile .t-mine{margin-top:6px;font-size:10px;color:#6ee787;
@@ -2838,7 +2858,7 @@ function histMineCell(r){
 }
 // 表头排序：点一次按该列降序，再点切升序；空值永远排最后
 let HIST_MACHINES = [];
-let HIST_SORT = {key: "max_idle_seconds", dir: -1};
+let HIST_SORT = {key: "current_idle", dir: -1};
 
 function histSort(key){
   if(HIST_SORT.key === key) HIST_SORT.dir = -HIST_SORT.dir;
@@ -2867,12 +2887,16 @@ function histTh(key, label){
   const ind = on ? (HIST_SORT.dir < 0 ? "▼" : "▲") : "";
   return `<th class="sortable${on?" active":""}" onclick="histSort('${key}')" title="点击按「${label}」排序">${label}<span class="sort-ind">${ind}</span></th>`;
 }
-// 「当前容器」：别人正占着卡的容器名（多个只显示第一个，悬停看全部）
+// 「上次容器」：最近一次把卡占住的容器名（空下来以后也保留），多个折叠成 +N
 function histContCell(r){
-  const list = r.now_containers || [];
+  const list = r.last_containers || [];
+  const now = r.now_containers || [];
   if(!list.length) return `<span class="muted">-</span>`;
   const first = list[0], more = list.length > 1 ? ` +${list.length-1}` : "";
-  return `<span class="hist-cont" title="${esc("当前占卡容器：\n" + list.join("\n"))}">${esc(first)}${more}</span>`;
+  const when = r.last_containers_at ? new Date(r.last_containers_at*1000).toLocaleString() : "";
+  const tail = now.length ? "（现在还在占卡）" : "";
+  const tip = `上次占卡的容器${when?`（${when}）`:""}${tail}：\n` + list.join("\n");
+  return `<span class="hist-cont${now.length?" live":""}" title="${esc(tip)}">${esc(first)}${more}</span>`;
 }
 function histRender(){
   const box = document.getElementById("hist-body");
@@ -2890,7 +2914,7 @@ function histRender(){
     </tr>`).join("");
   box.innerHTML = `<table><thead><tr>
       ${histTh("ip","IP")}<th>备注</th><th>当前</th>
-      ${histTh("self_cards","我的占用")}<th>当前容器</th>
+      ${histTh("self_cards","我的占用")}<th>上次容器</th>
       ${histTh("current_idle","当前连续空闲")}${histTh("max_idle_seconds","最长连续空闲")}
       ${histTh("idle_seconds","累计空闲")}${histTh("idle_ratio","空闲率")}
       ${histTh("last_busy_at","最近被占用")}
