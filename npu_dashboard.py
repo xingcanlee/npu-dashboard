@@ -508,7 +508,11 @@ PHASE1_CMD = (
     # @@C：芯片级 board 信息，NPU Name 就是芯片 SKU（9382/9392/9362…），Board ID 0xB0~0xB3
     "echo @@C; \"$_nsmi\" info -t board -i 0 -c 0 2>/dev/null | head -12; "
     "echo @@T; echo $(( (_t1-_t0)/1000000 )); "
-    "echo @@D; docker ps -a --no-trunc --format {{.ID}}#{{.Names}}#{{.Status}}#{{.Image}} 2>&1; "
+    # @@D：容器清单（快路径：默认 socket 一次拿全）。
+    #      私有 dockerd / k8s 里的容器属于慢路径，只有归属查不到时才额外去问，
+    #      见 resolve_extra_containers()：先补私有 socket，再补 crictl。
+    "echo @@D; "
+    "docker ps -a --no-trunc --format '{{.ID}}#{{.Names}}#{{.Status}}#{{.Image}}#' 2>/dev/null; "
     "echo @@F; df -hP 2>&1; "
     "echo @@E"
 )
@@ -572,7 +576,8 @@ def ssh_run(ip, remote_cmd, timeout=SSH_TIMEOUT):
 
 def split_sections(text):
     """按 @@X 标记切分 Phase1 输出。"""
-    sec = {"H": "", "L": "", "S": "", "P": "", "N": "", "C": "", "T": "", "D": "", "F": ""}
+    sec = {"H": "", "L": "", "S": "", "P": "", "N": "", "C": "", "T": "", "D": "",
+           "F": ""}
     cur = None
     buf = []
     for line in text.splitlines():
@@ -873,7 +878,11 @@ def _num(s):
 
 
 def parse_docker(text):
-    """解析 docker ps -a，返回 (running[], exited[])"""
+    """解析 docker ps -a，返回 (running[], exited[])
+
+    第 5 列是来源：默认 socket 为空，私有 dockerd 则是 socket 路径，
+    这类容器默认 `docker ps` 看不到，标注出来免得跟本机容器混淆。
+    """
     running, exited = [], []
     for line in text.splitlines():
         line = line.strip()
@@ -883,15 +892,40 @@ def parse_docker(text):
         if len(cols) < 4:
             continue
         cid, name, status, image = cols[0], cols[1], cols[2], cols[3]
+        src = cols[4].strip() if len(cols) > 4 else ""
         item = {
             "id": cid, "short": cid[:12], "name": name,
-            "status": status, "image": image,
+            "status": status, "image": image, "src": src,
         }
         if status.startswith("Up"):
             running.append(item)
         else:
             exited.append(item)
     return running, exited
+
+
+def parse_k8s_containers(text):
+    """解析 crictl ps -o json，返回 (running[], ) 形状与 docker 一致。"""
+    out = []
+    text = (text or "").strip()
+    if not text:
+        return out
+    try:
+        data = json.loads(text)
+    except Exception:  # noqa: BLE001
+        return out
+    for c in (data.get("containers") or []):
+        cid = str(c.get("id") or "")
+        meta = c.get("metadata") or {}
+        name = str(meta.get("name") or "")
+        image = str((c.get("image") or {}).get("image") or c.get("imageRef") or "")
+        image = image.split("://")[-1]
+        state = str(c.get("state") or "")
+        item = {"id": cid, "short": cid[:12], "name": name or cid[:12],
+                "status": "Up" if "RUNNING" in state else state,
+                "image": image, "src": "k8s"}
+        out.append(item)
+    return out
 
 
 def parse_disks(text):
@@ -923,6 +957,66 @@ def parse_disks(text):
             "avail": cols[3], "pct": pct, "mount": " ".join(cols[5:]),
         })
     return disks
+
+
+def missing_container_ids(phase2_text, known):
+    """Phase2 输出里出现、但 docker 列表里查不到的容器 ID（去重、保持顺序）。
+
+    返回空列表说明默认 socket 已经能全解释清楚，后面那两步慢查询就不用做了。
+    """
+    miss = []
+    for line in phase2_text.splitlines():
+        if not line.startswith("PIDREC|"):
+            continue
+        m = CGROUP_CID_RE.search(line)
+        if m and m.group(1) not in known and m.group(1) not in miss:
+            miss.append(m.group(1))
+    return miss
+
+
+# 慢路径 1：私有 dockerd（有人用 --host 起独立 daemon，容器挂在 /tmp/xxx/docker.sock 下）
+EXTRA_DOCKER_CMD = (
+    "for _s in /tmp/*/docker.sock /run/*/docker.sock; do "
+    "[ -S \"$_s\" ] || continue; "
+    "[ \"$_s\" = /run/docker.sock ] && continue; "
+    "DOCKER_HOST=unix://$_s docker ps -a --no-trunc "
+    "--format '{{.ID}}#{{.Names}}#{{.Status}}#{{.Image}}#'\"$_s\" 2>/dev/null; "
+    "done"
+)
+
+# 慢路径 2：k8s（containerd CRI），docker 看不到，用 crictl 查
+K8S_CMD = "crictl ps --no-trunc -o json 2>/dev/null | head -c 600000"
+
+
+def resolve_extra_containers(ip, missing, known):
+    """归属查不到时的回退：先问私有 dockerd，再问 k8s，都只针对没解析出来的那批 ID。
+
+    只把「确实占了卡」的那几个容器补进列表，避免把整机上几十个无关容器都列出来。
+    返回 (containers_by_id, 新增的运行中容器列表)。全程只在这台机器上多跑 1~2 条命令，
+    正常机器（默认 socket 能查全）完全不进这里。
+    """
+    added = []
+    if not missing:
+        return known, added
+    want = set(missing)
+
+    def _absorb(items):
+        for c in items:
+            if c["id"] in known or c["id"] not in want:
+                continue
+            known[c["id"]] = c
+            if c["status"].startswith("Up"):
+                added.append(c)
+
+    ok, out, _ = ssh_run(ip, EXTRA_DOCKER_CMD)
+    if ok and out.strip():
+        run2, _exit2 = parse_docker(out)
+        _absorb(run2)
+    if any(c not in known for c in missing):
+        ok, out, _ = ssh_run(ip, K8S_CMD)
+        if ok and out.strip():
+            _absorb(parse_k8s_containers(out))
+    return known, added
 
 
 def parse_proc_map(text, containers_by_id):
@@ -1141,7 +1235,17 @@ def check_server(ip, label):
             "$(xargs < /proc/$p/cgroup 2>/dev/null)\"; done"
         )
         ok2, stdout2, _ = ssh_run(ip, cmd2)
-        proc_map = parse_proc_map(stdout2, containers_by_id) if ok2 else {}
+        if ok2:
+            # 快路径解析不出来（私有 dockerd / k8s 容器）才回退追问，正常机器不产生额外 SSH
+            missing = missing_container_ids(stdout2, containers_by_id)
+            if missing:
+                containers_by_id, extra = resolve_extra_containers(
+                    ip, missing, containers_by_id)
+                if extra:
+                    out["containers_running"] = running + extra
+            proc_map = parse_proc_map(stdout2, containers_by_id)
+        else:
+            proc_map = {}
         for p in procs:
             info = proc_map.get(str(p["pid"]), {})
             p["container"] = info.get("owner", "未解析")
@@ -2055,8 +2159,12 @@ function contRows(list){
   if(!list.length) return `<tr><td colspan="4" class="muted">无</td></tr>`;
   return list.map(c=>{
     const mine=isMine(c.name);
+    // 来源标记：k8s（crictl 查到）或私有 dockerd（非默认 socket）
+    let src = "";
+    if(c.src === "k8s") src = `<span class="tag" title="k8s（containerd）里的容器，默认 docker ps 看不到">k8s</span>`;
+    else if(c.src) src = `<span class="tag" title="跑在私有 dockerd 上：${esc(c.src)}">私有 dockerd</span>`;
     return `<tr class="${mine?'row-mine':''}">
-      <td class="cname"><div class="cname-wrap"><span class="badge ${mine?'b-mine':'b-other'}" title="${esc(c.name)}">${esc(c.name)}</span>${mine?' '+mineTag('我的'):''}</div></td>
+      <td class="cname"><div class="cname-wrap"><span class="badge ${mine?'b-mine':'b-other'}" title="${esc(c.name)}">${esc(c.name)}</span>${mine?' '+mineTag('我的'):''}${src?' '+src:''}</div></td>
       <td class="mono muted">${esc(c.short)}</td>
       <td>${esc(c.status)}</td>
       <td class="muted" title="${esc(c.image)}">${esc(c.image.length>52?c.image.slice(0,52)+'…':c.image)}</td>
