@@ -1670,6 +1670,21 @@ PAGE = r"""<!DOCTYPE html>
          padding:9px 16px;font-size:13px;box-shadow:0 8px 24px rgba(0,0,0,.45);
          opacity:0;pointer-events:none;transition:opacity .22s ease,transform .22s ease;z-index:99}
   .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+  /* 卡片右键菜单 */
+  .ctx{position:fixed;z-index:200;min-width:186px;max-height:calc(100vh - 20px);overflow:auto;
+       background:#161b22;border:1px solid #30363d;
+       border-radius:8px;padding:4px;box-shadow:0 10px 28px rgba(0,0,0,.55);font-size:12.5px}
+  .ctx-head{padding:6px 10px 5px;color:#8b949e;font-size:11px;border-bottom:1px solid #21262d;
+            margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}
+  .ctx-item{display:flex;align-items:center;justify-content:space-between;gap:14px;
+            padding:5px 10px;border-radius:5px;cursor:pointer;color:#c9d1d9;white-space:nowrap}
+  .ctx-item:hover{background:#1f6feb33;color:#fff}
+  .ctx-item .k{color:#6e7681;font-size:11px;font-family:var(--mono)}
+  .ctx-item.dis{color:#484f58;cursor:default}
+  .ctx-item.dis:hover{background:transparent;color:#484f58}
+  .ctx-item.danger{color:#f85149}
+  .ctx-item.danger:hover{background:#f8514922;color:#ff7b72}
+  .ctx-sep{height:1px;background:#21262d;margin:4px 2px}
 </style>
 </head>
 <body>
@@ -1727,6 +1742,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="loading">正在检查全部服务器…（逐台返回，最快的会先显示）</div>
 </div>
 <div class="foot">只读巡检：仅执行 hostname / uptime / npu-smi info / docker ps -a / cat /proc/&lt;pid&gt;/cgroup …，不做任何变更、不触碰任何容器。npu-smi 响应超过 20s 判定该机器存在问题。</div>
+<div id="ctx" class="ctx" hidden></div>
 
 <div class="toast" id="toast"></div>
 
@@ -1855,1359 +1871,122 @@ function showToast(msg){
   toastTimer = setTimeout(()=>el.classList.remove("show"), 1800);
 }
 
-// 判断是否为自己的（容器名或进程名里带我的关键词，支持多个关键词）
-// 关键词可在「设备管理」面板里修改，持久化在服务端；为空时不标记。
-let MINE_KEYS = [];
-function parseMineKeys(s){
-  return String(s==null?"":s).split(/[\s,，;；、]+/).map(x=>x.trim()).filter(Boolean);
+// ===== 卡片右键菜单：把各种信息复制走，外加单机操作 =====
+function deviceOf(ip){
+  const list = (typeof DEVICES !== "undefined" && DEVICES) || [];
+  return list.find(d=>d && d.ip===ip) || {ip};
 }
-function isMine(s){
-  if(!MINE_KEYS.length) return false;
-  const t = String(s==null?"":s);
-  return MINE_KEYS.some(k=>t.indexOf(k) >= 0);
+function uniqList(a){
+  const out=[];
+  (a||[]).forEach(x=>{ if(x && x!== "未解析" && out.indexOf(x)<0) out.push(x); });
+  return out;
 }
-function mineTag(txt){ return `<span class="badge b-mine">★ ${esc(txt||"我的")}</span>`; }
-
-function serverProblem(s){
-  if(!s.ok) return s.error || "连接失败";
-  return s.problem || "";
+function clip(s, n){
+  s = String(s==null?"":s);
+  return s.length>n ? s.slice(0,n-1)+"…" : s;
 }
-
-// 统一状态判定：磁贴左边框 / 目录点位 / 卡片圆点共用同一套语义
-// pend=检查中(蓝) bad=不通(红) prob=有异常(黄) full=全占(紫) partial=部分空(青) ok=全空(绿)
-function serverState(s){
-  if(!s) return "pend";
-  if(!s.ok) return "bad";
-  if(serverProblem(s)) return "prob";
-  if(s.card_total>0 && s.card_idle===0) return "full";
-  if(s.card_total>0 && s.card_idle<s.card_total) return "partial";
-  return "ok";   // 全部空闲
-}
-const STATE_COLOR = { pend:"#58a6ff", bad:"#f85149", prob:"#d29922",
-                      full:"#a371f7", partial:"#2dd4bf", ok:"#3fb950" };
-// 这批机器的标准卡数：少一张就标橙，提示"卡少了"
-const CARD_STD = 8;
-
-// 持续空闲时长：紧凑格式（3d5h / 7h12m / 25m / 40s）+ 颜色随时长加深
-function fmtIdle(sec){
-  if(sec==null) return "";
-  const s = Math.max(0, Math.floor(sec));
-  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60);
-  if(d > 0) return d + "d" + h + "h";
-  if(h > 0) return h + "h" + m + "m";
-  if(m > 0) return m + "m";
-  return s + "s";
-}
-// 越久越"值得用"：10分钟灰 → 1小时绿 → 6小时青 → 24小时蓝 → 更久金
-function idleCls(sec){
-  if(sec < 600) return "i1";
-  if(sec < 3600) return "i2";
-  if(sec < 21600) return "i3";
-  if(sec < 86400) return "i4";
-  return "i5";
-}
-function idleBadgeHtml(s){
-  if(!s || !s.ok || s.idle_seconds == null) return "";
-  const since = s.idle_since ? new Date(s.idle_since*1000).toLocaleString() : "";
-  const mineBit = s.self_cards ? `；你自己在用 ${s.self_cards} 张卡，不计入` : "";
-  const tip = `已连续空闲 ${fmtIdle(s.idle_seconds)}` +
-              (since ? `（自 ${since} 起）` : "") +
-              `：这段时间没有别人的进程占卡（共 ${s.card_total} 张）${mineBit}`;
-  return `<div class="t-idle ${idleCls(s.idle_seconds)}" title="${esc(tip)}">空闲 ${fmtIdle(s.idle_seconds)}</div>`;
-}
-
-function tileHtml(m){
-    const s = STATE[m.ip];
-    if(!s){
-      const lb0 = m.label && m.label !== m.ip ? `<div class="t-lbl">${esc(m.label)}</div>` : "";
-      return `<div class="tile pend" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
-        <button class="tile-refresh${REFRESHING.has(m.ip)?" spinning":""}" onclick="event.stopPropagation();checkOne('${esc(m.ip)}')" title="只重新检查这台机器">⟳</button>
-        <div class="t-ip mono">${esc(m.ip)}</div>
-        ${lb0}
-        <div class="t-lb">检查中…</div></div>`;
-    }
-    const prob = serverProblem(s);
-    const probShort = prob ? prob.split(/[：，]/)[0] : "";
-    const lbl = m.label && m.label !== m.ip ? m.label : "";
-    // 备注与 NPU 型号同一行、同一（mono）字体：小巧灵 · NPU 910C · 800T
-    const infoBits = [];
-    if (lbl) infoBits.push(esc(lbl));
-    if (s.npu_chip) {
-      infoBits.push("NPU " + esc(s.npu_chip) + (s.npu_tflops ? ` · ${s.npu_tflops}T` : ""));
-    } else if (s.npu_model) {
-      infoBits.push("NPU " + esc(s.npu_model));
-    }
-    const chipTitle = s.npu_chip
-      ? `Ascend910 ${esc(s.npu_chip)}：单卡 FP16 ${s.npu_tflops}T` + (s.npu_chip_src ? `（依据${s.npu_chip_src}）` : "")
-      : "";
-    const infoTitle = [
-      chipTitle,
-      s.npu_soc ? "soc " + s.npu_soc : "",
-      s.hw_product || "",
-      lbl
-    ].filter(Boolean).join(" · ");
-    const infoLine = infoBits.length
-      ? `<div class="t-host mono"${infoTitle?` title="${esc(infoTitle)}"`:""}>${infoBits.join(" · ")}</div>` : "";
-    // 占卡最多的容器：按容器聚合、数被占的不同 NPU 卡号，取最多者（并列取先出现者）
-    let topLine = "";
-    if(s.ok && (s.npu_procs||[]).length){
-      const agg = {};
-      s.npu_procs.forEach(p=>{
-        const k = p.container || p.name || "?";
-        (agg[k] = agg[k] || {name:k, npus:{}}).npus[p.npu] = 1;
-      });
-      const tops = Object.values(agg).sort((a,b)=>
-        Object.keys(b.npus).length - Object.keys(a.npus).length);
-      const n = Object.keys(tops[0].npus).length;
-      topLine = `<div class="t-top" title="占卡最多的容器：${esc(tops[0].name)}（${n} 张卡）">📦 ${esc(tops[0].name)} · ${n} 卡</div>`;
-    }
-    let num;
-    // 卡数比标准（8）少的机器：数字用橙色 + 角标提示，别当成正常机器
-    const fewCards = s.ok && s.card_total > 0 && s.card_total < CARD_STD;
-    if(s.ok && s.card_total>0){
-      num = `<div class="t-num${fewCards?" few":""}"${fewCards?` title="这台只有 ${s.card_total} 张卡（标准 ${CARD_STD} 张），可能有卡掉了或驱动没认全"`:""}>${s.card_idle}<span class="t-tot">/${s.card_total}</span>${fewCards?`<span class="t-few">${s.card_total}卡</span>`:""}</div>
-             <div class="t-lb">空闲卡</div>`;
+async function copyText(text, what){
+  const t = String(text==null?"":text);
+  if(!t){ showToast("没有可复制的内容"); return; }
+  try{
+    if(navigator.clipboard && window.isSecureContext !== false){
+      await navigator.clipboard.writeText(t);
     }else{
-      num = `<div class="t-num">-</div><div class="t-lb">无数据</div>`;
+      const ta = document.createElement("textarea");
+      ta.value = t; ta.style.position = "fixed"; ta.style.opacity = "0";
+      document.body.appendChild(ta); ta.select();
+      document.execCommand("copy");
+      ta.remove();
     }
-    const st = serverState(s);
-    let cls = (st==="bad" || st==="prob") ? "bad"
-            : st==="full" ? "full"
-            : st==="partial" ? "partial" : "ok";
-    // 本机 NPU 进程里命中「我的」关键词的容器名（去重；非容器归属不计入）
-    const NON_CONT = ["未解析","宿主机进程","K8s Pod","容器(未在列表中)"];
-    const myProcs = s.ok ? s.npu_procs.filter(p=>isMine(p.container)||isMine(p.name)) : [];
-    const myConts = [...new Set(myProcs.map(p=>p.container).filter(c=>c && NON_CONT.indexOf(c)<0))];
-    let mineLine = "";
-    if(myProcs.length){
-      cls += " mine";
-      if(myConts.length){
-        const more = myConts.length>1 ? ` 等 ${myConts.length} 个` : "";
-        mineLine = `<div class="t-mine" title="我的容器：${esc(myConts.join('、'))}">★ 我的容器：${esc(myConts[0])}${more}</div>`;
-      }else{
-        mineLine = `<div class="t-mine" title="我的进程 ${myProcs.length} 个（非容器）">★ 我的进程 ${myProcs.length} 个</div>`;
-      }
-    }
-    const idleBadge = idleBadgeHtml(s);
-    return `<div class="tile ${cls}${fewCards?" few":""}${idleBadge?" has-idle":""}" draggable="true" data-ip="${esc(m.ip)}" title="点击跳到该机详情；按住拖动可调整顺序">
-      <button class="tile-refresh${REFRESHING.has(m.ip)?" spinning":""}" onclick="event.stopPropagation();checkOne('${esc(m.ip)}')" title="只重新检查这台机器">⟳</button>
-      <div class="t-ip mono">${esc(s.ip)}</div>
-      ${infoLine}
-      ${num}
-      ${topLine}
-      ${mineLine}
-      ${probShort?`<div class="t-prob" title="${esc(prob)}">⚠ ${esc(probShort)}</div>`:""}
-      ${idleBadge}
-    </div>`;
+    showToast("已复制" + (what ? ("：" + clip(what, 40)) : ""));
+  }catch(e){ showToast("复制失败，请手动选中"); }
 }
 
-// ---------------- 分组（顶部横向 tab 切换 + 每组独立刷新间隔） ----------------
-const GRP_DEFAULT = "默认";
-const AUTO_OPTIONS = [[0,"关闭"],[15,"15s"],[20,"20s"],[30,"30s"],[60,"60s"],[300,"5min"]];
-let GROUP_INTERVALS = {};                       // 组名 -> 秒（未配置则跟随顶部自动刷新）
-const grpLast = {};                             // 组名 -> 上次开始检查的时间戳
-const grpBusy = {};                             // 组名 -> 是否正在检查
-let TAB = (()=>{                                 // 当前选中的分组（?tab= 优先，其次浏览器本地）
-  try{
-    const q = new URLSearchParams(location.search).get("tab");
-    if(q) return q;
-    return localStorage.getItem("npu.tab") || "";
-  }catch(_){ return ""; }
-})();
-
-function groupOf(m){ return (m && m.group ? String(m.group).trim() : "") || GRP_DEFAULT; }
-let META_GROUPS = [];                            // 服务端给的分组顺序（含暂时没有机器的空组）
-function groupList(){
-  const map = new Map();
-  META_GROUPS.forEach(n=>map.set(n || GRP_DEFAULT, []));
-  META.forEach(m=>{
-    const g = groupOf(m);
-    if(!map.has(g)) map.set(g, []);
-    map.get(g).push(m);
-  });
-  return [...map.entries()].map(([name, items])=>({name, items}));
-}
-// 当前 tab：记住的那组没了就退回第一组
-function activeGroupName(){
-  const names = groupList().map(g=>g.name);
-  return names.includes(TAB) ? TAB : (names[0] || GRP_DEFAULT);
-}
-function setTab(name){
-  TAB = name;
-  try{ localStorage.setItem("npu.tab", name); }catch(_){}
-  renderAll();
-  maybeCheckGroup(name);        // 切到没数据 / 已过期的组，顺手刷一次
-}
-function groupAutoSecs(name){
-  const v = GROUP_INTERVALS[name];
-  if(v !== undefined && v !== null) return parseInt(v,10) || 0;
-  const el = document.getElementById("auto");
-  return el ? (parseInt(el.value,10) || 0) : 0;
-}
-function grpStat(g){
-  let idle=0, total=0, bad=0, pend=0;
-  g.items.forEach(m=>{
-    const s = STATE[m.ip];
-    if(!s){ pend++; return; }
-    if(!s.ok){ bad++; return; }
-    idle += s.card_idle||0; total += s.card_total||0;
-  });
-  return {idle, total, bad, pend};
-}
-// 顶部横向 tab：每组的台数 / 空闲卡一眼可见，右边是本组自己的刷新间隔
-function renderTabs(){
-  const gs = groupList();
-  if(!gs.length) return "";
-  const cur = activeGroupName();
-  const tabs = gs.map(g=>{
-    const st = grpStat(g);
-    return `<div class="tab${g.name===cur?" on":""}" onclick="setTab('${esc(g.name)}')"
-        title="切换到「${esc(g.name)}」分组：${g.items.length} 台，空闲 ${st.idle}/${st.total}">
-      <span class="tname">${esc(g.name)}</span>
-      <span class="tnum">${g.items.length} 台</span>
-      <span class="tnum">空闲 <b>${st.idle}</b>/${st.total}</span>
-      ${st.bad?`<span class="tbad">${st.bad} 不通</span>`:""}
-      ${st.pend?`<span class="tnum">${st.pend} 检查中</span>`:""}
-    </div>`;
-  }).join("");
-  const secs = groupAutoSecs(cur);
-  const opts = AUTO_OPTIONS.map(([v,t])=>
-    `<option value="${v}"${v===secs?" selected":""}>${t}</option>`).join("");
-  return `<div class="tabs">
-    <div class="tabs-list">${tabs}</div>
-    <div class="tab-r" title="「${esc(cur)}」组的自动刷新间隔（自己的设置优先，没设置就跟随顶部）">
-      本组刷新
-      <select data-g="${esc(cur)}" onchange="setGroupInterval(this.dataset.g, this.value)">${opts}</select>
-    </div>
-  </div>`;
-}
-// 只渲染当前 tab 那组的磁贴 + 详情卡片
-function renderBoard(){
-  const name = activeGroupName();
-  const g = groupList().find(x=>x.name===name);
-  if(!g) return `<div class="card"><div class="cbody muted">还没有设备，点右上角「设备管理」添加。</div></div>`;
-  const body = g.items.map(m => STATE[m.ip] ? renderServer(STATE[m.ip]) : skeletonCard(m)).join("");
-  return `<div class="board">${g.items.map(tileHtml).join("")}</div>${body}`;
+function ctxFacts(ip){
+  const s = (typeof STATE !== "undefined" && STATE[ip]) || {};
+  const d = deviceOf(ip);
+  const lbl = (d.label && d.label !== ip) ? d.label : "";
+  const user = d.ssh_user || "root";
+  const chip = s.npu_chip ? (s.npu_chip + (s.npu_tflops ? (" · " + s.npu_tflops + "T/卡") : ""))
+                          : (s.npu_model || "");
+  const cards = (s.card_total > 0) ? (s.card_idle + "/" + s.card_total + " 空闲") : "";
+  const idle = (s.idle_seconds != null) ? fmtIdle(s.idle_seconds) : "";
+  const procs = uniqList((s.npu_procs||[]).map(p=>p.container));
+  const running = uniqList((s.containers_running||[]).map(c=>c.name));
+  const mine = uniqList((s.npu_procs||[]).filter(p=>isMine(p.container)||isMine(p.name)).map(p=>p.container));
+  const line = [ip, lbl, s.hostname||"", chip, cards, idle?("空闲 "+idle):"", procs.join("|")]
+                 .filter(Boolean).join("\t");
+  return {s, d, lbl, user, chip, cards, idle, procs, running, mine, line};
 }
 
-function ownerBadge(kind, owner){
-  if(kind==="container") return `<span class="badge b-cont" title="${esc(owner)}">容器 ${esc(owner)}</span>`;
-  if(kind==="k8s") return `<span class="badge b-k8s">K8s Pod</span>`;
-  if(kind==="host") return `<span class="badge b-host">宿主机进程（非容器）</span>`;
-  return `<span class="badge b-other">未解析</span>`;
+function closeCtx(){
+  const el = document.getElementById("ctx");
+  if(el){ el.hidden = true; el.innerHTML = ""; }
 }
 
-// 唯一 die 数（同一 die 上多个进程只算 1 个 die 被占用）
-function uniqDies(procs){ return new Set(procs.map(p=>p.npu+":"+p.die)).size; }
-
-function chipCell(c, procsByChip){
-  const busy = procsByChip[c.npu+":"+c.die] && procsByChip[c.npu+":"+c.die].length>0;
-  let cls="chip";
-  if(busy) cls+=" busy";
-  else if(c.health==="Critical") cls+=" crit";
-  else if(c.health==="Warning") cls+=" warn";
-  const pct = c.hbm_tot>0 ? Math.min(100, c.hbm_use/c.hbm_tot*100) : 0;
-  const color = busy? "" : (c.health==="Critical"?"#f85149":(c.health==="Warning"?"#d29922":""));
-  const barStyle = color? `style="background:${color}"`:"";
-  const resid = (!busy && c.hbm_use>0);
-  return `<div class="${cls}">
-     <div class="top"><span class="phy">NPU${c.npu}·die${c.die}</span>
-       <span>${esc(c.health||"-")}</span></div>
-     <div class="bar"><i ${barStyle} style="width:${pct.toFixed(1)}%"></i></div>
-     <div class="meta"><span>AICore ${c.aicore}%</span>
-       <span>${c.hbm_use}/${c.hbm_tot}MB${resid?' <span style="color:#d29922">残留</span>':''}</span></div>
-  </div>`;
-}
-
-function procGroups(procs){
-  if(!procs.length) return `<div class="muted" style="padding:2px 0 10px">无正在运行的 NPU 进程（所有卡空闲）</div>`;
-  const map = new Map();
-  procs.forEach(p=>{
-    const key = (p.kind||"") + "|" + (p.container||"未解析");
-    if(!map.has(key)) map.set(key, {kind:p.kind||"", owner:p.container||"未解析", items:[]});
-    map.get(key).items.push(p);
-  });
-  const arr = [...map.values()];
-  const mineOf = g => isMine(g.owner) || g.items.some(x=>isMine(x.name));
-  arr.sort((a,b)=>(mineOf(b)?1:0)-(mineOf(a)?1:0));
-  return arr.map(g=>{
-    const items = g.items.slice().sort((a,b)=>a.npu-b.npu || a.die-b.die);
-    const cards = [...new Set(items.map(p=>p.npu))].sort((a,b)=>a-b);
-    const mine = mineOf(g);
-    const h = Math.max(26, items.length*24 + (items.length-1)*4);
-    const rows = items.map(p=>`<div class="gi mono">
-        <span class="gi-card">NPU${p.npu}·die${p.die}</span>
-        <span class="gi-pid">pid ${esc(p.pid)}</span>
-        <span class="gi-name" title="${esc(p.name)}">${esc(p.name)}</span>
-        <span class="gi-mem">${p.mem} MB</span>
-      </div>`).join("");
-    return `<div class="grp${mine?' grp-mine':''}">
-      <div class="grp-left">
-        ${ownerBadge(g.kind, g.owner)}${mine?' '+mineTag('我的'):''}
-        <div class="g-cards">占用 <b style="color:var(--fg)">${cards.length}</b> 张卡：${cards.map(c=>'NPU'+c).join('、')}<br>共 ${uniqDies(items)} 个 die / ${items.length} 个进程</div>
-      </div>
-      <svg class="brace" width="16" height="${h}" viewBox="0 0 16 100" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M15,1 C8,1 11,5 11,13 L11,37 C11,45 7,47 1,50 C7,53 11,55 11,63 L11,87 C11,95 8,99 15,99"
-              fill="none" stroke="currentColor" stroke-width="1.8" vector-effect="non-scaling-stroke"/>
-      </svg>
-      <div class="grp-right">${rows}</div>
-    </div>`;
-  }).join("");
-}
-
-function contRows(list){
-  if(!list.length) return `<tr><td colspan="4" class="muted">无</td></tr>`;
-  return list.map(c=>{
-    const mine=isMine(c.name);
-    // 来源标记：k8s（crictl 查到）或私有 dockerd（非默认 socket）
-    let src = "";
-    if(c.src === "k8s") src = `<span class="tag" title="k8s（containerd）里的容器，默认 docker ps 看不到">k8s</span>`;
-    else if(c.src) src = `<span class="tag" title="跑在私有 dockerd 上：${esc(c.src)}">私有 dockerd</span>`;
-    return `<tr class="${mine?'row-mine':''}">
-      <td class="cname"><div class="cname-wrap"><span class="badge ${mine?'b-mine':'b-other'}" title="${esc(c.name)}">${esc(c.name)}</span>${mine?' '+mineTag('我的'):''}${src?' '+src:''}</div></td>
-      <td class="mono muted">${esc(c.short)}</td>
-      <td>${esc(c.status)}</td>
-      <td class="muted" title="${esc(c.image)}">${esc(c.image.length>52?c.image.slice(0,52)+'…':c.image)}</td>
-    </tr>`;
-  }).join("");
-}
-
-function diskRows(disks){
-  if(!disks || !disks.length) return `<div class="muted" style="padding:2px 0 8px">无数据</div>`;
-  return disks.slice().sort((a,b)=>b.pct-a.pct).map(d=>{
-    const color = d.pct>=95 ? "#f85149" : (d.pct>=85 ? "#d29922" : "var(--acc)");
-    const emph = d.pct>=95 ? `style="color:${color};font-weight:600"` : "";
-    return `<tr>
-      <td class="mono">${esc(d.mount)}</td>
-      <td class="muted mono" title="${esc(d.fs)}">${esc(d.used)}</td>
-      <td class="muted mono">${esc(d.size)}</td>
-      <td class="muted mono">${esc(d.avail)}</td>
-      <td class="mono" ${emph}>${d.pct}%</td>
-      <td style="width:150px"><div class="dbar"><i style="width:${Math.min(100,d.pct)}%;background:${color}"></i></div></td>
-    </tr>`;
-  }).join("");
-}
-
-function renderServer(s){
-  const st = serverState(s);
-  let dot;
-  if(st==="bad") dot = `<span class="dot off"></span>`;
-  else if(st==="prob") dot = `<span class="dot warn"></span>`;
-  else if(st==="full") dot = `<span class="dot full"></span>`;
-  else if(st==="partial") dot = `<span class="dot partial"></span>`;
-  else dot = `<span class="dot on"></span>`;
-  let body;
-  if(!s.ok){
-    body = `<div class="cbody"><div class="err">${esc(s.error||"连接失败")}</div></div>`;
-  }else{
-    const procsByChip={};
-    s.npu_procs.forEach(p=>{
-      const k=p.npu+":"+p.die; (procsByChip[k]=procsByChip[k]||[]).push(p);
-    });
-    const chips = s.chips.map(c=>chipCell(c,procsByChip)).join("");
-    body = `<div class="cbody">
-      <div class="sec-title">芯片状态（${s.card_total||0} 卡 / ${s.chips.length} die）${s.npu_chip?`<span class="tag mono" style="margin-left:8px" title="单卡 FP16 算力 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+esc(s.npu_chip_src)+"）":""}">${esc(s.npu_chip)} · ${s.npu_tflops}T/卡 · 合计 ${(s.card_total||0)*(s.npu_tflops||0)}T</span>`:""}${(s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" style="margin-left:8px">标准 ${CARD_STD} 卡，这台少 ${CARD_STD-s.card_total} 张</span>`:""}${s.idle_seconds!=null?`<span class="tag mono t-idle-detail ${idleCls(s.idle_seconds)}" style="margin-left:8px" title="自 ${s.idle_since?new Date(s.idle_since*1000).toLocaleString():"?"} 起没有别人的进程占卡${s.self_cards?`（你自己在用 ${s.self_cards} 张，不计入）`:""}">已空闲 ${fmtIdle(s.idle_seconds)}</span>`:""}</div>
-      <div class="grid">${chips||'<span class="muted">无数据</span>'}</div>
-      <div class="sec-title">卡占用 → 容器归属（共 ${uniqDies(s.npu_procs)} 个 die 被占用，${s.npu_procs.length} 个进程）</div>
-      ${procGroups(s.npu_procs)}
-      <details class="sec"><summary>运行中的容器（${s.containers_running.length}）</summary>
-      <table><thead><tr><th>容器名</th><th>ID</th><th>状态</th><th>镜像</th></tr></thead>
-      <tbody>${contRows(s.containers_running)}</tbody></table></details>
-      ${s.docker_error?`<div class="err">docker 异常：${esc(s.docker_error)}</div>`:""}
-      ${s.containers_exited.length?`<details class="sec"><summary>已退出 / 停止的容器（${s.containers_exited.length}）</summary>
-        <table><thead><tr><th>容器名</th><th>ID</th><th>状态</th><th>镜像</th></tr></thead>
-        <tbody>${contRows(s.containers_exited)}</tbody></table></details>`:""}
-      <div class="sec-title">磁盘空间（${(s.disks||[]).length} 个挂载点，按使用率排序）</div>
-      ${(s.disks&&s.disks.length)?`<table><thead><tr>
-        <th>挂载点</th><th>已用</th><th>总量</th><th>可用</th><th>使用率</th><th>占用</th>
-      </tr></thead><tbody>${diskRows(s.disks)}</tbody></table>`:diskRows(s.disks)}
-    </div>`;
-  }
-  // 标题行精简：备注为主、IP 次要；型号 / uptime / load / npu-smi 版本收进悬停提示
-  const lbl = s.label && s.label !== s.ip ? s.label : "";
-  const tip = [
-    s.hostname?`主机名 ${s.hostname}`:"",
-    s.hw_product?`整机 ${s.hw_product}`:"",
-    s.npu_chip?`Ascend910 ${s.npu_chip} · 单卡 FP16 ${s.npu_tflops}T${s.npu_chip_src?"（依据"+s.npu_chip_src+"）":""}`:"",
-    s.npu_soc?`soc ${s.npu_soc}`:"",
-    s.npu_version?`npu-smi ${s.npu_version}`:"",
-    s.uptime||"",
-    s.loads?`load ${s.loads}`:"",
-    (s.npu_ms!=null)?`本次检查 ${(s.npu_ms/1000).toFixed(1)}s`:""
-  ].filter(Boolean).join(" · ");
-  return `<div class="card${(s.ok && s.card_total>0 && s.card_total<CARD_STD)?" few":""}" id="srv-${esc(s.ip)}">
-    <div class="chead"${tip?` title="${esc(tip)}"`:""}>
-      ${dot}
-      <span class="ip mono">${esc(s.ip)}</span>
-      ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
-      ${(s.npu_ms!=null && s.npu_ms>20000)?`<span class="tag mono" style="color:#f85149;border-color:#f85149">npu-smi 响应 ${(s.npu_ms/1000).toFixed(1)}s</span>`:""}
-      ${s.problem?`<span class="tag" style="color:#f85149;border-color:#f85149">⚠ ${esc(s.problem)}</span>`:""}
-      ${(s.ok && s.card_total>0 && s.card_total<CARD_STD)?`<span class="tag fewtag" title="标准 ${CARD_STD} 张卡，这台只认出 ${s.card_total} 张">仅 ${s.card_total} 卡</span>`:""}
-      <span class="spacer"></span>
-    </div>
-    ${body}
-  </div>`;
-}
-
-const STATE = {};   // ip -> 服务器结果；不存在表示尚未返回
-let META = [];
-const REFRESHING = new Set();   // 正在单机重新检查的 ip（磁贴 ⟳ 按钮转圈）
-
-// ---------------- 平台系列筛选（A2 / A3 / A5） ----------------
-let SERIES_FILTER = "";   // "" = 全部；后端返回 series（芯片型号推断），label 前缀兜底
-function seriesOf(ip){
-  const s = STATE[ip];
-  if(s && s.series) return s.series;
-  const m = META.find(x=>x.ip===ip);
-  const mm = /^A([235])(?![0-9A-Za-z])/.exec(String((m && m.label) || "").trim());
-  return mm ? ("A" + mm[1]) : "";
-}
-function seriesMatch(ip){
-  return !SERIES_FILTER || seriesOf(ip) === SERIES_FILTER;
-}
-// 筛选只影响可见性：磁贴 / 详情卡片 / 目录项统一加 .hide；统计也只算可见机器
-function applySeriesFilter(){
-  META.forEach(m=>{
-    const show = seriesMatch(m.ip);
-    document.querySelectorAll('.tile[data-ip="'+m.ip+'"]').forEach(el=>el.classList.toggle("hide", !show));
-    document.querySelectorAll('.toc-item[data-ip="'+m.ip+'"]').forEach(el=>el.classList.toggle("hide", !show));
-    const card = document.getElementById("srv-"+m.ip);
-    if(card) card.classList.toggle("hide", !show);
-  });
-  // 与分组展示融合：有筛选时，组内一台可见机器都没有的分组整组隐藏（页面分组块与目录组标题）
-  const gany = name => { const g = groupList().find(x=>x.name===name); return !!g && g.items.some(m=>seriesMatch(m.ip)); };
-  document.querySelectorAll("#wrap details.grp").forEach(gd=>{
-    if(!SERIES_FILTER){ gd.classList.remove("hide"); return; }
-    gd.classList.toggle("hide", !gany(gd.dataset.group));
-  });
-  document.querySelectorAll("#toc .toc-grp").forEach(t=>{
-    if(!SERIES_FILTER){ t.classList.remove("hide"); return; }
-    t.classList.toggle("hide", !gany(t.dataset.group));
-  });
-}
-function setSeriesFilter(v){
-  SERIES_FILTER = v || "";
-  applySeriesFilter();
-  summary();
-  showToast(SERIES_FILTER ? ("已筛选平台 " + SERIES_FILTER) : "已显示全部机器");
-}
-
-function summary(){
-  let on=0,idleCards=0,busyCards=0,crit=0,cont=0,proc=0,mine=0,pending=0,bad=0,total=0;
-  // 顶部汇总只统计当前 tab 这组（并遵守平台筛选）
-  const items = (groupList().find(g=>g.name===activeGroupName())||{items:[]}).items;
-  items.forEach(m=>{
-    if(!seriesMatch(m.ip)) return;   // 筛选时只统计可见机器
-    total++;
-    const s=STATE[m.ip];
-    if(!s){pending++;return;}
-    if(!s.ok){bad++;return;}
-    if(serverProblem(s)) bad++;
-    on++;
-    cont += s.containers_running.length;
-    proc += s.npu_procs.length;
-    s.npu_procs.forEach(p=>{ if(isMine(p.container)||isMine(p.name)) mine++; });
-    idleCards += s.card_idle || 0;
-    busyCards += s.card_busy || 0;
-    s.chips.forEach(c=>{ if(c.health==="Critical") crit++; });
-  });
-  document.getElementById("s-on").textContent = on + (pending?(" / "+total+"（"+pending+" 检查中）"):"");
-  document.getElementById("s-idle").textContent = idleCards;
-  document.getElementById("s-busy").textContent = busyCards;
-  document.getElementById("s-bad").textContent = bad;
-  document.getElementById("s-crit").textContent = crit;
-  document.getElementById("s-cont").textContent = cont;
-  document.getElementById("s-proc").textContent = proc;
-  document.getElementById("s-mine").textContent = mine;
-}
-
-function skeletonCard(m){
-  const lbl = m.label && m.label !== m.ip ? m.label : "";
-  return `<div class="card" id="srv-${esc(m.ip)}">
-    <div class="chead"><span class="dot" style="background:#58a6ff"></span>
-      <span class="ip mono">${esc(m.ip)}</span>
-      ${lbl?`<span class="lbl">${esc(lbl)}</span>`:""}
-      <span class="spacer"></span><span class="tag">检查中…</span></div>
-    <div class="cbody"><div class="loading">正在检查…</div></div></div>`;
-}
-
-// ---------------- 设备目录（右侧，点击快速跳转） ----------------
-let tocActiveIp = null;   // 目录高亮指向的机器
-let tocLockIp = null;     // 刚点了跳转：短暂锁定，重绘后重新对准目标卡片
-let tocLockAt = 0;
-
-function tocMarkActive(ip){
-  tocActiveIp = ip;
-  document.querySelectorAll(".toc-item").forEach(it=>
-    it.classList.toggle("active", it.dataset.ip === ip));
-}
-
-function renderTOC(){
-  const list = document.getElementById("toc-list");
-  if(!list) return;
-  const item = m=>{
-    const s = STATE[m.ip];
-    // 点位与磁贴/卡片同一套状态：蓝检查中 红不通 黄异常 紫满负荷 绿正常
-    const st = serverState(s);
-    const c = STATE_COLOR[st];
-    const lbl = (m.label && m.label !== m.ip) ? m.label : "";
-    const note = st==="bad" ? ("✗ " + (s.error || "连接失败"))
-               : st==="prob" ? ("⚠ " + s.problem)
-               : st==="full" ? "空闲卡 0（全部被占用）"
-               : st==="partial" ? ("空闲卡 " + (s.card_idle||0) + "/" + s.card_total) : "";
-    const title = (m.label || m.ip) + (note ? "　" + note : "");
-    return `<div class="toc-item${m.ip===tocActiveIp?" active":""}" data-ip="${esc(m.ip)}" onclick="tocJump('${esc(m.ip)}')" title="${esc(title)}">
-      <span class="dot" style="background:${c}"></span>
-      ${lbl?`<span class="mono">${esc(m.ip)}</span><span class="ti-label">${esc(lbl)}</span>`
-           :`<span class="ti-label mono">${esc(m.ip)}</span>`}
-    </div>`;
-  };
-  // 目录只列当前 tab 这组的机器（切换 tab 后目录跟着换）
-  const g = groupList().find(x=>x.name===activeGroupName());
-  const items = g ? g.items : [];
-  list.innerHTML = items.map(item).join("");
-}
-function tocJump(ip){
-  const card = document.getElementById("srv-" + ip);
-  if(!card) return;
-  tocLockIp = ip; tocLockAt = Date.now();
-  // 不用平滑动画：部分内嵌浏览器里 behavior:'smooth' 会整个不动，即时跳转最可靠
-  card.scrollIntoView({block:"start"});
-  tocMarkActive(ip);
-}
-// 目录底部「回到顶部」：即时回顶并清除目录高亮
-function scrollToTop(){
-  window.scrollTo(0, 0);
-  tocMarkActive("");
-}
-// 页面滚动时同步目录高亮（当前可见的最上面一台）
-let tocRaf = null;
-window.addEventListener("scroll", ()=>{
-  if(tocRaf) return;
-  tocRaf = requestAnimationFrame(()=>{
-    tocRaf = null;
-    let cur = null;
-    for(const it of document.querySelectorAll(".toc-item")){
-      const c = document.getElementById("srv-" + it.dataset.ip);
-      if(c && c.getBoundingClientRect().top <= 120) cur = it;
-    }
-    if(cur && cur.dataset.ip !== tocActiveIp) tocMarkActive(cur.dataset.ip);
-  });
-}, {passive:true});
-
-function renderAll(){
-  const savedY = window.scrollY;   // 渲染会整体替换 DOM：先记住滚动位置
-  // 记住展开的 <details>（运行中/已退出容器等）：按 机器IP+小节名 记录，重绘后恢复
-  // （摘要里的「（N）」数量会变，剥掉后作稳定 key）
-  const dKey = d => {
-    const card = d.closest(".card");
-    const sum = d.querySelector("summary");
-    return (card && card.id && sum) ? card.id.slice(4) + "|" + sum.textContent.replace(/[（(].*/, "").trim() : null;
-  };
-  const openDetails = {};
-  document.querySelectorAll("#wrap details[open]").forEach(d=>{
-    const k = dKey(d);
-    if(k) openDetails[k] = true;
-  });
-  // 锚点：当前正在看的机器卡片（在视口内才锚定）
-  const aEl = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
-  const aTop = aEl ? aEl.getBoundingClientRect().top : null;
-  const anchorTop = (aTop != null && aTop >= 0 && aTop <= window.innerHeight) ? aTop : null;
-  document.getElementById("wrap").innerHTML = renderTabs() + renderBoard();
-  // 恢复重绘前展开的小节（否则每次自动刷新都会把展开的容器列表缩回去）
-  document.querySelectorAll("#wrap details").forEach(d=>{
-    if(openDetails[dKey(d)]) d.open = true;
-  });
-  summary();
-  renderTOC();
-  applySeriesFilter();   // 重绘会重建 DOM：筛选状态要重新套上
-  requestAnimationFrame(()=>{
-    // 刚点了目录跳转：重绘后重新对准目标卡片（跳转后 1.5s 内的重绘不打断定位）
-    if(tocLockIp && (Date.now() - tocLockAt) < 1500){
-      const c = document.getElementById("srv-" + tocLockIp);
-      if(c){ c.scrollIntoView({block:"start"}); return; }
-    }
-    const el = (tocActiveIp && document.getElementById("srv-" + tocActiveIp)) || null;
-    if(anchorTop != null && el){
-      // 锚定补偿：上方卡片高度变化（如骨架变全量）时按差值修正，卡片不漂移
-      const delta = el.getBoundingClientRect().top - anchorTop;
-      if(Math.abs(delta) > 1) window.scrollTo(0, savedY + delta);
-      return;
-    }
-    // 其余情况：恢复刷新前的滚动位置（自动刷新不再把页面顶回顶部）
-    if(Math.abs(window.scrollY - savedY) > 1) window.scrollTo(0, savedY);
-  });
-}
-
-let running = false;
-let pendingRecheck = false;
-let tickTimer = null;
-let pendingManual = false;   // 排队中的重跑是否为手动（手动=只查当前筛选出的机器）
-
-// 重绘节流：逐台返回时合并成一次整页重绘；弹窗打开时先不重绘（关掉再补）
-let renderTimer = null;
-function renderSoon(){
-  if(renderTimer) return;
-  renderTimer = setTimeout(()=>{
-    renderTimer = null;
-    const ov = document.getElementById("dev-overlay");
-    if(ov && ov.classList.contains("show")) return;
-    renderAll();
-  }, 200);
-}
-
-// 非当前 tab 的组在后台刷新时，只更新顶部 tab 上的数字，不重绘整页
-let tabsTimer = null;
-function tabsSoon(){
-  if(tabsTimer) return;
-  tabsTimer = setTimeout(()=>{
-    tabsTimer = null;
-    const el = document.querySelector("#wrap .tabs");
-    if(!el) return;
-    const box = document.createElement("div");
-    box.innerHTML = renderTabs();
-    if(box.firstElementChild) el.replaceWith(box.firstElementChild);
-  }, 400);
-}
-
-// 自动刷新：每秒看一眼，哪一组到了自己的间隔就只刷那一组
-function startTicker(){
-  if(tickTimer) clearInterval(tickTimer);
-  tickTimer = setInterval(tickTick, 1000);
-}
-function tickTick(){
-  if(!META.length || running) return;
-  const now = Date.now();
-  groupList().forEach(g=>{
-    const secs = groupAutoSecs(g.name);
-    if(secs <= 0 || grpBusy[g.name]) return;
-    // 非当前 tab 第一次见到时先记时间，等它自己的间隔到了再刷（避免开页面就 90 台一起打）
-    if(grpLast[g.name] === undefined){
-      grpLast[g.name] = now;
-      if(g.name !== activeGroupName()) return;
-    }
-    if(now - grpLast[g.name] >= secs*1000) checkGroup(g.name);
-  });
-}
-
-// 切到某个 tab 时：没数据或已过期就顺手刷一次
-function maybeCheckGroup(name){
-  const g = groupList().find(x=>x.name===name);
-  if(!g || grpBusy[name]) return;
-  const secs = groupAutoSecs(name);
-  const last = grpLast[name] || 0;
-  const missing = g.items.some(m=>!STATE[m.ip]);
-  if(missing || (secs > 0 && Date.now() - last >= secs*1000)) checkGroup(name);
-}
-
-// 自动刷新：读间隔 -> 持久化到服务端（重启保留）-> 保证调度器在跑
-async function scheduleAuto(persist){
-  const sel = document.getElementById("auto");
-  const secs = parseInt(sel.value, 10) || 0;
-  startTicker();
-  if(persist){
-    try{
-      const r = await fetch("/api/devices",{method:"POST",
-        headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({action:"settings", auto_refresh:secs})});
-      const j = await r.json();
-      showToast(j.ok ? "设置已保存" : (j.message||"保存失败"));
-    }catch(e){ showToast("保存失败：" + e.message); }
-  }
-  return secs;
-}
-
-// 并发上限：组内机器逐批检查，避免 50+ 台同时 SSH 把本机压住
-async function poolMap(items, limit, fn){
-  let idx = 0;
-  const n = Math.min(limit || 6, items.length);
-  await Promise.all(Array.from({length: n}, async ()=>{
-    while(idx < items.length){
-      const it = items[idx++];
-      await fn(it);
-    }
-  }));
-}
-
-// 单组刷新：只请求本组的机器，返回结果后合并重绘
-async function checkGroup(name){
-  if(grpBusy[name]) return;
-  const g = groupList().find(x=>x.name===name);
-  if(!g) return;
-  grpBusy[name] = true;
-  grpLast[name] = Date.now();
-  try{
-    await poolMap(g.items, 6, async m=>{
-      try{
-        const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
-        const d = await r.json();
-        STATE[m.ip] = d.server;
-        const t = document.getElementById("s-time");
-        if(t) t.textContent = d.checked_at;
-      }catch(e){
-        STATE[m.ip] = {ok:false, ip:m.ip, label:m.label, error:String(e),
-          chips:[], npu_procs:[], containers_running:[], containers_exited:[],
-          hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
-          card_total:0, card_idle:0, card_busy:0, duration_ms:0};
-      }
-      // 只有当前 tab 那组才整页重绘；其它组在后台刷，只更新 tab 上的数字
-      if(name === activeGroupName()) renderSoon(); else tabsSoon();
-    });
-  } finally {
-    grpBusy[name] = false;
-  }
-  if(name === activeGroupName()) renderSoon(); else tabsSoon();
-}
-
-// 修改某一组的独立刷新间隔（持久化到 settings.group_intervals）
-async function setGroupInterval(name, val){
-  const secs = parseInt(val, 10) || 0;
-  GROUP_INTERVALS[name] = secs;
-  grpLast[name] = Date.now();
-  try{
-    const sel = document.getElementById("auto");
-    const r = await fetch("/api/devices",{method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({action:"settings",
-        auto_refresh: parseInt(sel.value,10)||0,
-        group_intervals: GROUP_INTERVALS})});
-    const j = await r.json();
-    showToast(j.ok ? `「${name}」刷新间隔已保存` : (j.message||"保存失败"));
-  }catch(e){ showToast("保存失败：" + e.message); }
-  renderSoon();
-}
-
-// 应用服务端持久化的自动刷新设置（不触发保存）
-function applyAutoSetting(secs){
-  const sel = document.getElementById("auto");
-  const v = String(secs);
-  if([...sel.options].some(o=>o.value===v)) sel.value = v;
-}
-
-// 应用服务端持久化的设置（自动刷新间隔 + 我的关键词 + SSH 用户/私钥）
-function applySettings(st){
-  if(!st) return;
-  applyAutoSetting(st.auto_refresh);
-  GROUP_INTERVALS = (st.group_intervals && typeof st.group_intervals === "object")
-    ? st.group_intervals : {};
-  if(typeof st.mine_key === "string"){
-    MINE_KEYS = parseMineKeys(st.mine_key);
-    const el = document.getElementById("mine");
-    if(el) el.value = st.mine_key;
-  }
-  const su = document.getElementById("ssh-user");
-  if(su && typeof st.ssh_user === "string") su.value = st.ssh_user;
-  const sk = document.getElementById("ssh-key");
-  if(sk && typeof st.ssh_key === "string") sk.value = st.ssh_key;
-}
-
-// 重新拉取启用设备清单；已不在清单里的结果立即丢弃（屏蔽 / 删除后立刻从页面消失）
-async function refreshMeta(){
-  const meta = await (await fetch("/api/servers",{cache:"no-store"})).json();
-  META = meta.servers;
-  META_GROUPS = Array.isArray(meta.groups) ? meta.groups : [];
-  const ips = new Set(META.map(m=>m.ip));
-  Object.keys(STATE).forEach(ip=>{ if(!ips.has(ip)) delete STATE[ip]; });
-  return META;
-}
-
-// manual=true（按钮点击）：只重新检查当前筛选（A2/A3/A5）内的机器；
-// 无参调用（首次加载 / 自动刷新 / 设备清单变更）：始终检查全部机器。
-async function check(manual){
-  if(running){ pendingRecheck = true; pendingManual = !!manual; return; }
-  running = true; pendingRecheck = false; pendingManual = !!manual;
-  const btn=document.getElementById("btn");
-  btn.disabled=true; btn.textContent="检查中…";
-  let list = META;
-  if(!Object.keys(STATE).length){
-    document.getElementById("wrap").innerHTML =
-      `<div class="loading">正在检查「${esc(activeGroupName())}」分组的服务器…（逐台返回，最快的会先显示）</div>`;
-  }
-  try{
-    await refreshMeta();
-    renderAll();
-    // 手动刷新：只重查当前 tab 那组（其它组按各自间隔自己刷）；
-    // 有平台筛选（A2/A3/A5）时，只重查该组里筛选命中的机器，被筛掉的保留旧数据。
-    const name = activeGroupName();
-    grpBusy[name] = false;
-    if(manual && SERIES_FILTER){
-      const items = (groupList().find(g=>g.name===name)||{items:[]}).items;
-      list = items.filter(m=>seriesMatch(m.ip));
-      await poolMap(list, 6, async m=>{
-        try{
-          const r = await fetch("/api/check?ip="+encodeURIComponent(m.ip),{cache:"no-store"});
-          const d = await r.json();
-          STATE[m.ip] = d.server;
-          const t = document.getElementById("s-time");
-          if(t) t.textContent = d.checked_at;
-        }catch(e){
-          STATE[m.ip] = {ok:false, ip:m.ip, label:m.label, error:String(e),
-            chips:[], npu_procs:[], containers_running:[], containers_exited:[],
-            hostname:"", uptime:"", loads:"", npu_version:"", npu_ms:null, problem:"",
-            card_total:0, card_idle:0, card_busy:0, duration_ms:0};
-        }
-        renderSoon();
-      });
-    }else{
-      await checkGroup(name);
-    }
-  }catch(e){
-    document.getElementById("wrap").innerHTML =
-      `<div class="card"><div class="cbody err">请求失败：${esc(e)}</div></div>`;
-  }finally{
-    running = false;
-    btn.disabled=false; btn.textContent="刷新 / 重新检查";
-    if(manual && SERIES_FILTER) showToast("已刷新筛选出的 " + list.length + " 台机器");
-    if(pendingRecheck){ pendingRecheck=false; const m0=pendingManual; pendingManual=false; check(m0); }
-  }
-}
-
-// 单机重新检查（磁贴右上角 ⟳）：只请求这一台，与全局刷新互不阻塞
-async function checkOne(ip){
-  if(!ip || REFRESHING.has(ip)) return;
-  REFRESHING.add(ip);
-  renderAll();          // 让该磁贴的 ⟳ 进入转圈状态
-  try{
-    const r = await fetch("/api/check?ip="+encodeURIComponent(ip),{cache:"no-store"});
-    const d = await r.json();
-    STATE[ip] = d.server;
-    document.getElementById("s-time").textContent = d.checked_at;
-    showToast("已刷新 " + ip);
-  }catch(e){
-    showToast("刷新 " + ip + " 失败：" + e);
-  }finally{
-    REFRESHING.delete(ip);
-    renderAll();
-  }
-}
-
-// ---------------- 设备管理 ----------------
-let DEVICES = [];
-let DEV_PUB = "";
-
-function openDevices(){
-  const ov = document.getElementById("dev-overlay");
-  ov.classList.add("show");
-  document.getElementById("dev-msg").textContent = "";
-  // 秒开：先用上一次拿到的清单渲染，再去后台刷新（避免点了之后空白等接口）
-  if(DEVICES.length){
-    renderDevices();
-  }else{
-    document.getElementById("dev-list").innerHTML =
-      `<tr><td colspan="5" class="muted">加载中…</td></tr>`;
-  }
-  reloadDevices();
-}
-function closeDevices(){
-  document.getElementById("dev-overlay").classList.remove("show");
-  renderAll();          // 弹窗期间暂停了主页面重绘，这里补一次
-}
-
-async function reloadDevices(){
-  try{
-    const d = await (await fetch("/api/devices",{cache:"no-store"})).json();
-    DEVICES = d.devices || [];
-    DEV_PUB = d.pub || "";
-    if(d.settings) applySettings(d.settings);
-    renderDevices();
-  }catch(e){
-    document.getElementById("dev-list").innerHTML =
-      `<tr><td colspan="4" class="err">加载失败：${esc(e)}</td></tr>`;
-  }
-}
-
-function renderDevices(){
-  const rows = DEVICES.length ? DEVICES.map(d=>`
-    <tr class="${d.enabled?'':'dim-row'}">
-      <td><label class="sw"><input type="checkbox" ${d.enabled?'checked':''}
-          onchange="toggleDevice('${esc(d.ip)}', this.checked)">${d.enabled?'启用':'已屏蔽'}</label></td>
-      <td class="mono">${esc(d.ip)}${d.ssh_user?`<div class="muted">SSH: ${esc(d.ssh_user)}</div>`:''}</td>
-      <td><input class="lbl-in" type="text" value="${esc(d.label||'')}" placeholder="备注（可直接修改）"
-          onchange="updateLabel('${esc(d.ip)}', this.value)"
-          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
-      <td><input class="lbl-in" type="text" list="grp-names" value="${esc(d.group||'')}" placeholder="默认"
-          title="归属分组：从下拉里选，或直接输入新名字（新组会自动多出一个 tab）"
-          onchange="updateGroup('${esc(d.ip)}', this.value)"
-          onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}"></td>
-      <td class="ops"><button class="mini ghost" onclick="rekeyDevice('${esc(d.ip)}')"
-            title="重新弹出 cmd 窗口，输入该机登录密码以重新写入公钥">修改密码</button><button class="mini ghost" onclick="removeDevice('${esc(d.ip)}')">删除</button></td>
-    </tr>`).join("") : `<tr><td colspan="5" class="muted">暂无设备</td></tr>`;
-  document.getElementById("dev-list").innerHTML = rows;
-  document.getElementById("dev-pub").textContent = DEV_PUB || "-";
-  renderGroupChips();
-  // 分组下拉建议：已有的组（含空组名 => 默认）
-  const dl = document.getElementById("grp-names");
-  if(dl){
-    const names = new Set([GRP_DEFAULT]);
-    DEVICES.forEach(d=>{ if(d.group) names.add(d.group); });
-    Object.keys(GROUP_INTERVALS).forEach(n=>names.add(n));
-    META_GROUPS.forEach(n=>names.add(n));
-    dl.innerHTML = [...names].map(n=>`<option value="${esc(n)}"></option>`).join("");
-  }
-}
-
-// 设备管理里的分组条：显示每组台数，可改名 / 删除
-function renderGroupChips(){
-  const el = document.getElementById("grp-chips");
-  if(!el) return;
-  el.innerHTML = groupList().map(g=>{
-    const isDef = g.name === GRP_DEFAULT;
-    return `<span class="grp-chip">${esc(g.name)} <b>${g.items.length}</b>
-      ${isDef ? "" : `<a class="act" href="javascript:void(0)" onclick="renameGroup('${esc(g.name)}')" title="重命名">✎</a><a class="act del" href="javascript:void(0)" onclick="deleteGroup('${esc(g.name)}')" title="删除（组里的机器回到默认组）">✕</a>`}
-    </span>`;
-  }).join("");
-}
-
-async function applyGroupResult(r, fallback){
-  if(!r.ok){ showToast(r.message || fallback); return false; }
-  DEVICES = r.devices || DEVICES;
-  if(r.settings) applySettings(r.settings);
-  await refreshMeta();
-  renderDevices();
-  renderAll();
-  showToast(r.message || fallback);
-  return true;
-}
-
-async function addGroup(){
-  const el = document.getElementById("grp-new");
-  const name = ((el && el.value) || "").trim();
-  if(!name){ showToast("请输入分组名"); return; }
-  try{
-    const r = await postDevice({action:"group_add", name});
-    if(await applyGroupResult(r, "新增失败")){ if(el) el.value = ""; setTab(name); }
-  }catch(e){ showToast("新增失败：" + e.message); }
-}
-
-async function renameGroup(oldName){
-  const input = prompt("把分组「" + oldName + "」改名为：", oldName);
-  if(input === null) return;
-  const nv = input.trim();
-  if(!nv || nv === oldName) return;
-  try{
-    const r = await postDevice({action:"group_rename", name:oldName, new:nv});
-    if(await applyGroupResult(r, "改名失败")){ if(TAB === oldName) setTab(nv); }
-  }catch(e){ showToast("改名失败：" + e.message); }
-}
-
-async function deleteGroup(name){
-  const g = groupList().find(x=>x.name===name);
-  const n = g ? g.items.length : 0;
-  const tip = "删除分组「" + name + "」？" + (n ? ("\n这 " + n + " 台机器会回到「" + GRP_DEFAULT + "」分组（机器本身不删）。") : "");
-  if(!confirm(tip)) return;
-  try{
-    const r = await postDevice({action:"group_delete", name});
-    if(await applyGroupResult(r, "删除失败")){ if(TAB === name) setTab(GRP_DEFAULT); }
-  }catch(e){ showToast("删除失败：" + e.message); }
-}
-
-async function postDevice(body){
-  const r = await fetch("/api/devices",{method:"POST",
-    headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
-  return await r.json();
-}
-
-async function addDevice(){
-  const ip = document.getElementById("dev-ip").value.trim();
-  const label = document.getElementById("dev-label").value.trim();
-  const group = (document.getElementById("dev-group")||{}).value?.trim() || "";
-  const msg = document.getElementById("dev-msg");
-  if(!ip){ msg.textContent = "请输入 IP 或主机名"; return; }
-  const b = document.getElementById("dev-addbtn");
-  b.disabled=true; b.textContent="添加中…";
-  try{
-    const r = await postDevice({action:"add", ip, label, group});
-    DEVICES = r.devices || DEVICES;
-    renderDevices();
-    if(r.ok){
-      document.getElementById("dev-ip").value="";
-      document.getElementById("dev-label").value="";
-      if(document.getElementById("dev-group")) document.getElementById("dev-group").value="";
-      msg.textContent = "已加入清单，并已尝试弹出 cmd 窗口安装公钥。"
-        + (r.bat? ` 若未弹出，可手动运行：${r.bat}` : "");
-      showToast("已加入清单并保存");
-    }else{
-      msg.textContent = "添加失败：" + (r.message||"");
-    }
-  }catch(e){ msg.textContent = "添加失败：" + e; }
-  finally{ b.disabled=false; b.textContent="添加并配置公钥"; }
-}
-
-async function removeDevice(ip){
-  if(!confirm("确认从清单删除设备 "+ip+" ？\n（只从面板清单移除，不会影响该机器上的任何容器/进程）")) return;
-  await postDevice({action:"remove", ip});
-  await reloadDevices();
-  await refreshMeta();   // 立即从主页面移除
-  renderAll();
-  showToast("已删除并保存");
-  check();
-}
-
-async function toggleDevice(ip, enabled){
-  await postDevice({action:"toggle", ip, enabled});
-  await reloadDevices();
-  await refreshMeta();   // 屏蔽 / 恢复立即反映到主页面
-  renderAll();
-  showToast(enabled ? "已启用并保存" : "已屏蔽并保存");
-  check();
-}
-
-// 修改设备备注（持久化，重启保留）
-async function updateLabel(ip, label){
-  try{
-    const r = await postDevice({action:"update", ip, label});
-    if(!r.ok){ showToast(r.message||"保存失败"); return; }
-    DEVICES = r.devices || DEVICES;
-    const m = META.find(x=>x.ip===ip); if(m) m.label = label;
-    if(STATE[ip]) STATE[ip].label = label;   // 卡片标题里的备注立即更新
-    renderDevices();
-    renderAll();
-    showToast("备注已保存");
-  }catch(e){ showToast("保存失败：" + e.message); }
-}
-
-// 修改设备分组（持久化；页面立即按新分组重排）
-async function updateGroup(ip, group){
-  try{
-    const r = await postDevice({action:"update", ip, group});
-    if(!r.ok){ showToast(r.message||"保存失败"); return; }
-    DEVICES = r.devices || DEVICES;
-    const m = META.find(x=>x.ip===ip); if(m) m.group = group;
-    renderDevices();
-    await refreshMeta();
-    renderAll();
-    showToast(group ? ("已移到分组「"+group+"」") : "已移回默认分组");
-  }catch(e){ showToast("保存失败：" + e.message); }
-}
-
-// 修改「我的关键词」：持久化到服务端，立即刷新「我的」标记
-async function saveMineKey(v){
-  const mk = String(v||"").trim();
-  if(mk.length > 256){ showToast("关键词过长（最多 256 字符）"); return; }
-  try{
-    const r = await postDevice({action:"settings", mine_key: mk});
-    if(!r.ok){ showToast(r.message||"保存失败"); return; }
-    MINE_KEYS = parseMineKeys(mk);
-    renderAll();       // 主页面「我的进程 / ★我的」标记立即更新
-    renderDevices();
-    showToast(MINE_KEYS.length ? ("已保存 " + MINE_KEYS.length + " 个关键词") : "已清空关键词（不再标记「我的」）");
-  }catch(e){ showToast("保存失败：" + e.message); }
-}
-
-// 保存 SSH 用户 / 私钥（持久化到服务端；留空表示用默认 root / 自动探测）
-async function saveSshSetting(){
-  const u = (document.getElementById("ssh-user").value||"").trim() || "root";
-  const k = (document.getElementById("ssh-key").value||"").trim();
-  const msg = document.getElementById("dev-msg");
-  try{
-    const r = await postDevice({action:"settings", ssh_user: u, ssh_key: k});
-    if(!r.ok){ if(msg) msg.textContent = r.message||"保存失败"; showToast(r.message||"保存失败"); return; }
-    if(r.settings) applySettings(r.settings);
-    if(typeof r.pub === "string"){ DEV_PUB = r.pub; document.getElementById("dev-pub").textContent = DEV_PUB || "-"; }
-    if(msg) msg.textContent = "SSH 设置已保存。";
-    showToast("SSH 设置已保存");
-  }catch(e){ if(msg) msg.textContent = "保存失败：" + e; showToast("保存失败：" + e.message); }
-}
-
-// 重新认证：重新弹出 cmd 窗口，输入该机登录密码重装公钥（不保存密码）
-async function rekeyDevice(ip){
-  if(!confirm("将重新弹出 cmd 窗口，输入 "+ip+" 的登录密码以重新写入公钥。\n\n继续？")) return;
-  const msg = document.getElementById("dev-msg");
-  try{
-    const r = await postDevice({action:"rekey", ip});
-    DEVICES = r.devices || DEVICES;
-    renderDevices();
-    if(r.ok){
-      msg.textContent = "已弹出 cmd 窗口，请输入该机登录密码重新认证。"
-        + (r.bat ? ` 若未弹出，可手动运行：${r.bat}` : "");
-      showToast("已弹出认证窗口");
-    }else{
-      msg.textContent = "操作失败：" + (r.message||"");
-      showToast(r.message||"操作失败");
-    }
-  }catch(e){ msg.textContent = "操作失败：" + e; }
-}
-
-// ---------------- 设备互通检查 ----------------
-let MESH = {};   // ip -> row（该机互相 ping 的结果）
-
-function openMesh(){
-  document.getElementById("mesh-overlay").classList.add("show");
-  runMesh();
-}
-function closeMesh(){ document.getElementById("mesh-overlay").classList.remove("show"); }
-
-// ---------------- 空闲排行（按面板自己积累的历史流水统计） ----------------
-function openHistory(){
-  // 深链接：?hist=1&sort=current_idle&dir=asc 可以直接指定排序
-  const q = new URLSearchParams(location.search);
-  const sk = q.get("sort");
-  if(sk) HIST_SORT = {key: sk, dir: q.get("dir") === "asc" ? 1 : -1};
-  document.getElementById("hist-overlay").classList.add("show");
-  loadHistory();
-}
-function closeHistory(){ document.getElementById("hist-overlay").classList.remove("show"); }
-
-function histStateCell(r){
-  if(r.state === "idle") return `<span class="dot on"></span>空闲`;
-  if(r.state === "busy") return `<span class="dot full"></span>占用`;
-  return `<span class="dot off"></span>未知`;
-}
-// 「我的占用」：星标 + 卡数；有别人在占时一并说明，便于判断能不能直接用
-function histMineCell(r){
-  if(!r.self_cards) return `<span class="muted">-</span>`;
-  const when = r.self_at ? new Date(r.self_at*1000).toLocaleString() : "";
-  const tip = `你自己在用 ${r.self_cards} 张卡` +
-              (r.card_total ? `（共 ${r.card_total} 张）` : "") +
-              (r.others_cards ? `，另外别人还占 ${r.others_cards} 张` : "，别人没占") +
-              (when ? `；最后一次检查 ${when}` : "") +
-              `。自己的占用不影响空闲计时`;
-  return `<span class="hist-mine" title="${esc(tip)}">★ ${r.self_cards} 卡</span>`;
-}
-// 表头排序：点一次按该列降序，再点切升序；空值永远排最后
-let HIST_MACHINES = [];
-let HIST_SORT = {key: "current_idle", dir: -1};
-
-function histSort(key){
-  if(HIST_SORT.key === key) HIST_SORT.dir = -HIST_SORT.dir;
-  else HIST_SORT = {key: key, dir: key === "ip" ? 1 : -1};
-  histRender();
-}
-function histSorted(){
-  const key = HIST_SORT.key, dir = HIST_SORT.dir;
-  const val = r => {
-    if(key === "ip") return String(r.ip||"");
-    if(key === "state") return r.state || "";
-    const v = r[key];
-    return (v === null || v === undefined) ? null : v;
-  };
-  return HIST_MACHINES.slice().sort((a,b)=>{
-    const x = val(a), y = val(b);
-    if(x === null && y === null) return 0;
-    if(x === null) return 1;            // 空值垫底，跟升降序无关
-    if(y === null) return -1;
-    if(typeof x === "string") return x.localeCompare(y) * dir;
-    return (x - y) * dir;
-  });
-}
-function histTh(key, label){
-  const on = HIST_SORT.key === key;
-  const ind = on ? (HIST_SORT.dir < 0 ? "▼" : "▲") : "";
-  return `<th class="sortable${on?" active":""}" onclick="histSort('${key}')" title="点击按「${label}」排序">${label}<span class="sort-ind">${ind}</span></th>`;
-}
-// 「上次容器」：最近一次把卡占住的容器名（空下来以后也保留），多个折叠成 +N
-function histContCell(r){
-  const list = r.last_containers || [];
-  const now = r.now_containers || [];
-  if(!list.length) return `<span class="muted">-</span>`;
-  const first = list[0], more = list.length > 1 ? ` +${list.length-1}` : "";
-  const when = r.last_containers_at ? new Date(r.last_containers_at*1000).toLocaleString() : "";
-  const tail = now.length ? "（现在还在占卡）" : "";
-  const tip = `上次占卡的容器${when?`（${when}）`:""}${tail}：\n` + list.join("\n");
-  return `<span class="hist-cont${now.length?" live":""}" title="${esc(tip)}">${esc(first)}${more}</span>`;
-}
-function histRender(){
-  const box = document.getElementById("hist-body");
-  const rows = histSorted().map(r=>`<tr>
-      <td class="mono">${esc(r.ip)}</td>
-      <td class="muted">${esc(r.label||"")}</td>
-      <td>${histStateCell(r)}</td>
-      <td>${histMineCell(r)}</td>
-      <td>${histContCell(r)}</td>
-      <td class="mono">${r.current_idle!=null?`<b class="t-idle-detail ${idleCls(r.current_idle)}">${fmtIdle(r.current_idle)}</b>`:"-"}</td>
-      <td class="mono">${r.max_idle_seconds!=null?fmtIdle(r.max_idle_seconds):"-"}</td>
-      <td class="mono">${r.idle_seconds!=null?fmtIdle(r.idle_seconds):"-"}</td>
-      <td class="mono">${r.idle_ratio!=null?(r.idle_ratio*100).toFixed(0)+"%":"-"}</td>
-      <td class="muted mono">${r.last_busy_at?new Date(r.last_busy_at*1000).toLocaleString():"-"}</td>
-    </tr>`).join("");
-  box.innerHTML = `<table><thead><tr>
-      ${histTh("ip","IP")}<th>备注</th><th>当前</th>
-      ${histTh("self_cards","我的占用")}<th>上次容器</th>
-      ${histTh("current_idle","当前连续空闲")}${histTh("max_idle_seconds","最长连续空闲")}
-      ${histTh("idle_seconds","累计空闲")}${histTh("idle_ratio","空闲率")}
-      ${histTh("last_busy_at","最近被占用")}
-      </tr></thead><tbody>${rows}</tbody></table>`;
-}
-async function loadHistory(){
-  const box = document.getElementById("hist-body");
-  const hours = document.getElementById("hist-hours").value;
-  box.innerHTML = '<div class="loading">加载中…</div>';
-  try{
-    const j = await (await fetch("/api/history?hours="+encodeURIComponent(hours),{cache:"no-store"})).json();
-    const t = document.getElementById("hist-time");
-    if(t) t.textContent = "统计于 " + new Date(j.generated_at*1000).toLocaleString() + " · 事件 " + j.events + " 条";
-    HIST_MACHINES = j.machines || [];
-    if(!HIST_MACHINES.length){
-      box.innerHTML = '<div class="muted">还没有历史数据。面板每小时都在记录，跑一段时间后再来看。</div>';
-      return;
-    }
-    histRender();
-  }catch(e){
-    box.innerHTML = '<div class="err">加载失败：'+esc(e)+'</div>';
-  }
-}
-
-function meshCell(srcIp, dstIp){
-  if(srcIp===dstIp) return `<td class="mesh-diag" title="本机">·</td>`;
-  const row = MESH[srcIp];
-  if(!row) return `<td class="mesh-pend" title="检查中">…</td>`;
-  if(!row.ok) return `<td class="mesh-bad" title="${esc(row.error||"该机不可达")}">✗</td>`;
-  const t = (row.targets||[]).find(x=>x.ip===dstIp);
-  if(!t) return `<td class="mesh-na" title="未检测">–</td>`;
-  if(t.note === "no-ping") return `<td class="mesh-na" title="该机没有 ping 命令，无法探测">?</td>`;
-  if(t.recv == null) return `<td class="mesh-bad" title="${esc(t.raw||"无法解析 ping 结果")}">✗</td>`;
-  if(t.loss === 0) return `<td class="mesh-ok" title="0% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">✓</td>`;
-  if(t.recv > 0) return `<td class="mesh-warn" title="${t.loss}% 丢包${t.rtt?"，avg "+t.rtt+" ms":""}">${t.loss}%</td>`;
-  return `<td class="mesh-bad" title="100% 丢包（${esc(t.raw||"无响应")}）">✗</td>`;
-}
-
-function renderMesh(){
-  const el = document.getElementById("mesh-body");
-  if(!el) return;
-  const ips = META.map(m=>m.ip);
-  if(!ips.length){ el.innerHTML = `<div class="muted">尚未配置设备</div>`; return; }
-  const labelOf = ip => (META.find(m=>m.ip===ip)||{}).label || "";
-  const idxOf = ip => ips.indexOf(ip)+1;
-
-  // 汇总：可达 / 不可达方向数
-  let total=0, okc=0, badc=0, done=0;
-  ips.forEach(s=>{
-    if(MESH[s]) done++;
-    ips.forEach(t=>{
-      if(s===t) return;
-      total++;
-      const row = MESH[s];
-      if(!row) return;
-      if(!row.ok){ badc++; return; }
-      const x = (row.targets||[]).find(o=>o.ip===t);
-      if(x && x.recv>0) okc++; else badc++;
+function openCtx(ip, x, y){
+  const f = ctxFacts(ip);
+  const items = [
+    {label:"复制 IP", hint:ip, copy:ip},
+    {label:"复制备注", hint:f.lbl, copy:f.lbl, dis:!f.lbl},
+    {label:"复制主机名", hint:f.s.hostname||"", copy:f.s.hostname||"", dis:!f.s.hostname},
+    {label:"复制芯片型号", hint:f.chip, copy:f.chip, dis:!f.chip},
+    {label:"复制卡状态", hint:f.cards, copy:f.cards, dis:!f.cards},
+    {label:"复制空闲时长", hint:f.idle, copy:f.idle, dis:!f.idle},
+    {label:"复制占卡容器", hint:f.procs.join(", "), copy:f.procs.join(", "), dis:!f.procs.length},
+    {label:"复制我的容器", hint:f.mine.join(", "), copy:f.mine.join(", "), dis:!f.mine.length},
+    {label:"复制运行中容器", hint:f.running.join(", "), copy:f.running.join(", "), dis:!f.running.length},
+    {label:"复制整行（制表符）", hint:"IP\t备注\t主机名\t芯片\t卡\t空闲\t容器", copy:f.line},
+    {label:"复制 ssh 命令", hint:"ssh "+f.user+"@"+ip, copy:"ssh "+f.user+"@"+ip},
+    {sep:true},
+    {label:"只重新检查这台", act:()=>checkOne(ip)},
+    {label:"从列表中移除", danger:true, act:()=>removeDevice(ip)},
+  ];
+  const box = document.getElementById("ctx");
+  if(!box) return;
+  box.innerHTML = `<div class="ctx-head">${esc(ip + (f.lbl ? " · " + f.lbl : ""))}</div>` +
+    items.map((it,i)=>{
+      if(it.sep) return `<div class="ctx-sep"></div>`;
+      const cls = "ctx-item" + (it.dis?" dis":"") + (it.danger?" danger":"");
+      return `<div class="${cls}" data-i="${i}">${esc(it.label)}${
+        it.hint ? `<span class="k">${esc(clip(it.hint, 22))}</span>` : ""}</div>`;
+    }).join("");
+  box.querySelectorAll(".ctx-item").forEach(el=>{
+    const it = items[+el.dataset.i];
+    if(it.dis) return;
+    el.addEventListener("click", ev=>{
+      ev.stopPropagation();
+      closeCtx();
+      if(it.copy) copyText(it.copy, it.hint || it.label);
+      else if(it.act) it.act();
     });
   });
-  const pending = ips.length - done;
-  const sum = `<div class="mesh-sum">共 <b>${ips.length}</b> 台设备 / ${total} 个方向：
-      可达 <b class="ok">${okc}</b>，不可达或未知 <b class="bad">${badc}</b>
-      ${pending?`，<span class="muted">${pending} 台仍检查中…</span>`:""}</div>`;
-
-  const head = ips.map(ip=>`<th title="${esc(ip+' '+labelOf(ip))}">${idxOf(ip)}</th>`).join("");
-  const rows = ips.map(s=>{
-    const cells = ips.map(t=>meshCell(s,t)).join("");
-    return `<tr>
-      <th class="mesh-rowh" title="${esc(s+' '+labelOf(s))}">
-        ${idxOf(s)}. <span class="mono">${esc(s)}</span>
-        ${labelOf(s)?`<div class="muted" style="font-size:11px">${esc(labelOf(s))}</div>`:""}
-      </th>
-      ${cells}
-    </tr>`;
-  }).join("");
-
-  const legend = `<div class="mesh-legend">
-      ${ips.map((ip,i)=>`<b>${i+1}</b> = <span class="mono">${esc(ip)}</span>${labelOf(ip)?"（"+esc(labelOf(ip))+"）":""}`).join("　")}<br>
-      ✓ 可达（0% 丢包）　<b style="color:var(--warn)">n%</b> 丢包　✗ 不可达　? 无 ping　– 未检测　· 本机
-    </div>`;
-
-  el.innerHTML = `${sum}<div class="mesh-wrap"><table class="mesh">
-      <thead><tr><th class="mesh-rowh">发起方 ↓ ／ 目标方 →</th>${head}</tr></thead>
-      <tbody>${rows}</tbody></table></div>${legend}`;
+  box.hidden = false;
+  // 贴边时往里收，别出屏幕
+  const w = box.offsetWidth, h = box.offsetHeight;
+  const left = Math.min(x, window.innerWidth - w - 8);
+  const top = Math.min(y, window.innerHeight - h - 8);
+  box.style.left = Math.max(6, left) + "px";
+  box.style.top = Math.max(6, top) + "px";
 }
 
-async function runMesh(){
-  const ips = META.map(m=>m.ip);
-  const btn = document.getElementById("mesh-runbtn");
-  if(!ips.length){ document.getElementById("mesh-body").innerHTML = `<div class="muted">尚未配置设备</div>`; return; }
-  MESH = {};
-  if(btn){ btn.disabled=true; btn.textContent="检查中…"; }
-  document.getElementById("mesh-body").innerHTML = `<div class="loading">正在从各设备互相 ping…（逐台返回，最快的先显示）</div>`;
-  document.getElementById("mesh-time").textContent = "";
-  try{
-    await Promise.all(ips.map(async ip=>{
-      try{
-        const r = await fetch("/api/mesh?ip="+encodeURIComponent(ip),{cache:"no-store"});
-        const d = await r.json();
-        MESH[ip] = d.row;
-        if(d.checked_at) document.getElementById("mesh-time").textContent = "（检查于 "+d.checked_at+"）";
-      }catch(e){
-        MESH[ip] = {ip, ok:false, error:String(e), targets:[]};
-      }
-      renderMesh();
-    }));
-  }catch(e){
-    document.getElementById("mesh-body").innerHTML = `<div class="err">请求失败：${esc(e)}</div>`;
-  }finally{
-    if(btn){ btn.disabled=false; btn.textContent="重新检查"; }
-  }
-}
-
-// ---------------- 看板拖动排序（下方卡片联动同一顺序） ----------------
-let dragIp = null;
-// 磁贴点击 → 跳到该机详情：与拖拽共存，按下位移 <6px 才视为点击
-// （无 mousedown 记录的合成/键盘 click 视为位移 0；刚拖完排序的残留 click 忽略）
-let tileMouseDown = null;
-let tileDraggedAt = 0;
-document.addEventListener("mousedown", e=>{
-  const t = e.target.closest && e.target.closest(".tile");
-  tileMouseDown = t ? {x:e.clientX, y:e.clientY} : null;
-}, true);
-document.addEventListener("click", e=>{
-  if(e.target.closest && e.target.closest(".tile-refresh")) return;   // 单机刷新按钮自己处理
+// ===== 右键菜单挂载 =====
+document.addEventListener("contextmenu", e=>{
   const t = e.target.closest && e.target.closest(".tile");
   if(!t) return;
-  if(tileMouseDown){
-    const dx = e.clientX - tileMouseDown.x, dy = e.clientY - tileMouseDown.y;
-    tileMouseDown = null;
-    if(dx*dx + dy*dy > 36) return;   // 按下后拖动过：是排序拖拽，不是点击
-  }else if(Date.now() - tileDraggedAt < 300){
-    return;                          // 刚拖完排序，忽略紧随的残留 click
-  }
   const ip = t.dataset.ip;
-  if(ip) tocJump(ip);              // 复用目录跳转：滚动 + 目录高亮 + 重绘锁定
-});
-function clearDragMarks(){
-  document.querySelectorAll(".tile.drag-over,.tile.dragging")
-    .forEach(x=>x.classList.remove("drag-over","dragging"));
-}
-document.addEventListener("dragstart", e=>{
-  const t = e.target.closest && e.target.closest(".tile");
-  if(!t) return;
-  dragIp = t.dataset.ip;
-  t.classList.add("dragging");
-  if(e.dataTransfer){ e.dataTransfer.effectAllowed="move"; try{e.dataTransfer.setData("text/plain", dragIp);}catch(_){} }
-});
-document.addEventListener("dragover", e=>{
-  const t = e.target.closest && e.target.closest(".tile");
-  if(!t || !dragIp) return;
+  if(!ip) return;
   e.preventDefault();
-  if(e.dataTransfer) e.dataTransfer.dropEffect="move";
-  document.querySelectorAll(".tile.drag-over").forEach(x=>x.classList.remove("drag-over"));
-  if(t.dataset.ip !== dragIp) t.classList.add("drag-over");
+  openCtx(ip, e.clientX, e.clientY);
 });
-document.addEventListener("dragleave", e=>{
-  const t = e.target.closest && e.target.closest(".tile");
-  if(t) t.classList.remove("drag-over");
-});
-document.addEventListener("dragend", ()=>{
-  clearDragMarks(); dragIp=null;
-  tileDraggedAt = Date.now(); tileMouseDown = null;   // 拖完排序：短暂屏蔽残留 click
-});
-document.addEventListener("drop", async e=>{
-  const t = e.target.closest && e.target.closest(".tile");
-  clearDragMarks();
-  if(!t || !dragIp) return;
-  e.preventDefault();
-  const targetIp = t.dataset.ip;
-  const from = META.findIndex(m=>m.ip===dragIp);
-  const to = META.findIndex(m=>m.ip===targetIp);
-  dragIp = null;
-  if(from<0 || to<0 || from===to) return;
-  const [mv] = META.splice(from,1);
-  META.splice(to,0,mv);
-  renderAll();   // 看板与下方卡片同源，顺序一起变
-  try{
-    const r = await fetch("/api/devices",{method:"POST",headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({action:"reorder", order: META.map(m=>m.ip)})});
-    const j = await r.json();
-    showToast(j.ok ? "顺序已保存" : (j.message||"保存失败"));
-  }catch(e){ showToast("保存失败：" + e.message); }
-});
+document.addEventListener("click", e=>{
+  const box = document.getElementById("ctx");
+  if(box && !box.hidden && !(e.target.closest && e.target.closest("#ctx"))) closeCtx();
+}, true);
+document.addEventListener("keydown", e=>{ if(e.key === "Escape") closeCtx(); });
+window.addEventListener("blur", closeCtx);
+window.addEventListener("resize", closeCtx);
+window.addEventListener("scroll", closeCtx, true);
 
 // 按 IP 段一键整理：各 octet 按数字比较（9 < 17，避免字符串排序把 17 排到 9 前面），
 // 同网段自然聚拢；非 IPv4 的主机名条目排在 IP 之后、按名称排
