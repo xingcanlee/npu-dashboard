@@ -1318,6 +1318,7 @@ def check_server(ip, label):
         # 连不上不代表空闲被打断：保留已记录的起点，只标成「这次没确认」
         note_unreachable(ip)
         out["idle_seconds"], out["idle_since"] = _idle_view(ip)
+        out["idle_missed"], out["idle_last_ok"] = idle_flags(ip)
         return out
 
     sec = split_sections(stdout)
