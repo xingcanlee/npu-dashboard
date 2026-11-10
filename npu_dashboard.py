@@ -11,9 +11,11 @@ NPU 巡检面板（只读）
 新增设备时弹本地 cmd 让用户输入一次临时密码写入公钥，程序不保存任何密码。
 本地监听 127.0.0.1:8765
 """
+import atexit
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1053,34 +1055,145 @@ def parse_proc_map(text, containers_by_id):
     return result
 
 
-def _load_idle_state():
-    """启动时恢复「持续空闲起点」，文件损坏就当空表。"""
+def _idle_log(msg):
+    """空闲状态落盘出问题时留个痕，别静默吞掉（面板是 pythonw，没控制台可看）。"""
     try:
-        with open(IDLE_FILE, encoding="utf-8") as f:
-            raw = json.load(f)
+        with open(IDLE_FILE + ".log", "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
     except Exception:  # noqa: BLE001
-        return
+        pass
+
+
+def _idle_candidates():
+    """主文件 → 上一次快照 → 老 .tmp，依次尝试，谁先读出来用谁。"""
+    return [IDLE_FILE, IDLE_FILE + ".prev", IDLE_FILE + ".tmp"]
+
+
+def _load_idle_state():
+    """启动时恢复「持续空闲起点」。
+
+    兼容两种写法：老文件 {"ip": 1794...}，新文件 {"ip": {"since":…, "last_ok":…, "miss":…}}。
+    主文件读不出来时回退到 .prev / .tmp，避免一次坏写把历史空闲时长全丢了。
+    """
+    raw = None
+    for path in _idle_candidates():
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except FileNotFoundError:
+            continue
+        except Exception as e:  # noqa: BLE001
+            _idle_log("读取 %s 失败：%r" % (os.path.basename(path), e))
+            continue
+        if isinstance(raw, dict):
+            if path != IDLE_FILE:
+                _idle_log("主文件不可用，已回退到 %s（%d 台）" % (os.path.basename(path), len(raw)))
+            break
+        raw = None
     if not isinstance(raw, dict):
+        _idle_log("没有可用的 idle_state，按空表启动")
         return
     now = time.time()
     for ip, rec in raw.items():
         try:
-            since = float(rec["since"] if isinstance(rec, dict) else rec)
+            if isinstance(rec, dict):
+                since = float(rec.get("since"))
+                last_ok = float(rec.get("last_ok") or since)
+                miss = int(rec.get("miss") or 0)
+            else:
+                since = float(rec)
+                last_ok = since
+                miss = 0
         except Exception:  # noqa: BLE001
             continue
         if 0 < since <= now:
-            IDLE_STATE[ip] = {"since": since}
+            IDLE_STATE[ip] = {"since": since, "last_ok": last_ok, "miss": miss}
 
 
 def _save_idle_state():
-    """把当前空闲起点写盘（调用方已持锁）。"""
-    tmp = IDLE_FILE + ".tmp"
+    """把当前空闲起点写盘（调用方已持锁）。
+
+    写之前先留一份 .prev，tmp 文件名带 pid（多实例或杀进程时不会互相踩），
+    这样任何一次坏写都还能从上一版恢复。
+    """
+    tmp = "%s.%d.tmp" % (IDLE_FILE, os.getpid())
     try:
+        if os.path.exists(IDLE_FILE):
+            try:
+                shutil.copyfile(IDLE_FILE, IDLE_FILE + ".prev")
+            except Exception:  # noqa: BLE001
+                pass
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(IDLE_STATE, f, ensure_ascii=False)
         os.replace(tmp, IDLE_FILE)
+    except Exception as e:  # noqa: BLE001
+        _idle_log("写盘失败：%r" % (e,))
+        try:
+            os.remove(tmp)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _flush_idle_state():
+    """退出前再落一次盘，防止最后一次状态变化没写进去。"""
+    try:
+        with _IDLE_LOCK:
+            _save_idle_state()
     except Exception:  # noqa: BLE001
         pass
+
+
+atexit.register(_flush_idle_state)
+
+
+def _reconcile_idle_from_history():
+    """拿 history.jsonl 兜底：状态文件丢了也能把空闲起点找回来。
+
+    history 是只追加的流水，每台机器最后一次状态变化都在里面。若这里记的空闲起点
+    比流水里的晚（说明 idle_state.json 被重置过），就用流水里更早的那个，
+    绝不把已经空闲很久的机器改成「刚刚空闲」。人手动 busy 过的机器流水最后一条是
+    busy，不会被动到。
+    """
+    last = {}
+    try:
+        with open(HISTORY_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                last[rec.get("ip")] = rec
+    except FileNotFoundError:
+        return 0
+    except Exception as e:  # noqa: BLE001
+        _idle_log("读 history 失败：%r" % (e,))
+        return 0
+    now = time.time()
+    fixed = 0
+    with _IDLE_LOCK:
+        for ip, rec in last.items():
+            if not ip or rec.get("st") != "idle":
+                continue
+            try:
+                t = float(rec.get("t"))
+            except Exception:  # noqa: BLE001
+                continue
+            if not (0 < t <= now):
+                continue
+            cur = IDLE_STATE.get(ip)
+            if cur is None:
+                IDLE_STATE[ip] = {"since": t, "last_ok": t, "miss": 0}
+                fixed += 1
+            elif cur.get("since", now) > t + 1:
+                cur["since"] = t
+                fixed += 1
+        if fixed:
+            _save_idle_state()
+            _idle_log("按 history 补回 %d 台的空闲起点" % fixed)
+    return fixed
 
 
 def _append_history(rec):
@@ -1111,13 +1224,53 @@ def note_idle(ip, idle, now=None, cards=0, busy=0, self_cards=0, who=None):
                                  "who": (who or [])[:6]})
             return None, None
         if cur is None:
-            IDLE_STATE[ip] = {"since": now}
+            IDLE_STATE[ip] = {"since": now, "last_ok": now, "miss": 0}
             _save_idle_state()
             _append_history({"t": round(now, 1), "ip": ip, "st": "idle",
                              "cards": cards, "busy": busy, "self": self_cards})
             return 0.0, now
+        if cur.get("miss") or not cur.get("last_ok"):
+            # 从「失联」恢复：起点保留，只是把最近一次确认时间刷新
+            cur["miss"] = 0
+            cur["last_ok"] = now
+            _save_idle_state()
         since = cur.get("since", now)
         return max(0.0, now - since), since
+
+
+def note_unreachable(ip, now=None):
+    """这台机器这次没连上：**不动**已记录的空闲起点。
+
+    以前这里直接 note_idle(False) 把起点清掉，结果是机器抖一下（SSH 超时、网络闪断）
+    空闲时长就从头开始，看起来像「重启后被重置」。连不上只是没观测到，
+    按「没有新观测」处理：保留起点，记一笔失联次数和最后一次确认时间，
+    页面据此把徽标标成「未确认」。
+    """
+    now = now or time.time()
+    with _IDLE_LOCK:
+        cur = IDLE_STATE.get(ip)
+        if cur is None:
+            return False
+        cur["miss"] = int(cur.get("miss", 0)) + 1
+        _save_idle_state()
+        return True
+
+
+def idle_flags(ip):
+    """返回 (失联次数, 最后一次确认空闲的 epoch)，供页面提示用。"""
+    with _IDLE_LOCK:
+        cur = IDLE_STATE.get(ip) or {}
+        return int(cur.get("miss", 0)), cur.get("last_ok")
+
+
+def _idle_view(ip, now=None):
+    """只读地算「当前空闲了多久」，不写盘、不改状态（连不上时也要能显示原来的时长）。"""
+    now = now or time.time()
+    with _IDLE_LOCK:
+        cur = IDLE_STATE.get(ip)
+        if not cur:
+            return None, None
+        return max(0.0, now - cur.get("since", now)), cur.get("since")
 
 
 def record_state(ip, card_total, card_busy, self_cards, other_busy,
@@ -1162,8 +1315,9 @@ def check_server(ip, label):
     if not ok or "@@H" not in stdout:
         out["error"] = friendly_ssh_error(stderr)
         out["duration_ms"] = int((time.time() - t0) * 1000)
-        # 连不上就无法确认是否空闲：清掉空闲起点，避免恢复后显示成一直空着
-        note_idle(ip, False)
+        # 连不上不代表空闲被打断：保留已记录的起点，只标成「这次没确认」
+        note_unreachable(ip)
+        out["idle_seconds"], out["idle_since"] = _idle_view(ip)
         return out
 
     sec = split_sections(stdout)
@@ -1281,6 +1435,7 @@ def check_server(ip, label):
     out["idle_seconds"], out["idle_since"] = note_idle(
         ip, free_for_others, cards=out["card_total"], busy=out["other_busy"],
         self_cards=out["self_cards"], who=other_names)
+    out["idle_missed"], out["idle_last_ok"] = idle_flags(ip)
     out["other_containers"] = other_names
 
     # 机器异常判定：npu-smi 超 20s 或压根没输出
@@ -1528,6 +1683,8 @@ PAGE = r"""<!DOCTYPE html>
   .tile .t-idle.i3{color:#2dd4bf}
   .tile .t-idle.i4{color:#58a6ff}
   .tile .t-idle.i5{color:#e3b341;font-weight:600}
+  /* 这次没连上：时长沿用上次记录，画成虚线提示「未确认」 */
+  .tile .t-idle.stale{opacity:.62;border-bottom:1px dashed currentColor}
   /* 详情卡片里的同一指标（沿用磁贴配色） */
   .t-idle-detail.i1{color:#6e7681}
   .t-idle-detail.i2{color:#3fb950}
@@ -2023,13 +2180,18 @@ function idleCls(sec){
   return "i5";
 }
 function idleBadgeHtml(s){
-  if(!s || !s.ok || s.idle_seconds == null) return "";
+  if(!s || s.idle_seconds == null) return "";
   const since = s.idle_since ? new Date(s.idle_since*1000).toLocaleString() : "";
   const mineBit = s.self_cards ? `；你自己在用 ${s.self_cards} 张卡，不计入` : "";
-  const tip = `已连续空闲 ${fmtIdle(s.idle_seconds)}` +
-              (since ? `（自 ${since} 起）` : "") +
-              `：这段时间没有别人的进程占卡（共 ${s.card_total} 张）${mineBit}`;
-  return `<div class="t-idle ${idleCls(s.idle_seconds)}" title="${esc(tip)}">空闲 ${fmtIdle(s.idle_seconds)}</div>`;
+  // 这次没连上：时长接着上次记录算，标成「未确认」，别让人误以为是刚空闲
+  const stale = !s.ok;
+  const lastOk = s.idle_last_ok ? new Date(s.idle_last_ok*1000).toLocaleString() : "";
+  const tip = (stale
+      ? `已连续空闲 ${fmtIdle(s.idle_seconds)}（上次确认：${lastOk||since||"未知"}，这次没连上，按记录继续累加）`
+      : `已连续空闲 ${fmtIdle(s.idle_seconds)}` + (since ? `（自 ${since} 起）` : "")) +
+    `：这段时间没有别人的进程占卡（共 ${s.card_total||0} 张）${mineBit}`;
+  const txt = stale ? `空闲 ${fmtIdle(s.idle_seconds)}?` : `空闲 ${fmtIdle(s.idle_seconds)}`;
+  return `<div class="t-idle ${idleCls(s.idle_seconds)}${stale?" stale":""}" title="${esc(tip)}">${txt}</div>`;
 }
 
 function tileHtml(m){
@@ -3940,6 +4102,7 @@ def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
     url = "http://127.0.0.1:%d/" % port
     _load_idle_state()
+    _reconcile_idle_from_history()
     if not _single_instance_mutex(port):
         print("already running -> %s" % url)
         if sys.stdout is None:   # pythonw 无窗口：把面板打开后安静退出
