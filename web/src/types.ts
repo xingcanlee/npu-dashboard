@@ -174,6 +174,7 @@ export interface Settings {
   theme: 'auto' | 'light' | 'dark' | string;
   defaultKeyPath?: string;
   updatePolicy?: 'notify' | 'auto' | 'manual' | string;
+  updateProxy?: 'auto' | 'system' | 'direct' | string;
   ignoredVersion?: string;
 }
 
@@ -192,6 +193,8 @@ export interface ReleaseInfo {
   assetFound: boolean;
   updateAvailable: boolean;
   checkedAt?: string;
+  proxyRoute?: 'env' | 'system' | 'direct' | string;
+  proxyUrl?: string;
 }
 
 export interface UpdateStatus {
@@ -207,6 +210,9 @@ export interface UpdateStatus {
     | string;
   currentVersion: string;
   policy: 'notify' | 'auto' | 'manual' | string;
+  proxyMode?: 'auto' | 'system' | 'direct' | string;
+  lastProxyRoute?: 'env' | 'system' | 'direct' | string;
+  lastProxyUrl?: string;
   ignoredVersion?: string;
   release?: ReleaseInfo;
   lastCheckedAt?: string;

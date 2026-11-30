@@ -4,7 +4,7 @@ description: Inspect Ascend NPU clusters, find free or longest-idle NPU cards, d
 license: MIT
 metadata:
   author: npu-dashboard
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # NPUDash (`npudash`)

@@ -10,9 +10,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgVersion = (() => {
   try {
     const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
-    return pkg.version || '2.1.0';
+    return pkg.version || '2.2.0';
   } catch {
-    return '2.1.0';
+    return '2.2.0';
   }
 })();
 

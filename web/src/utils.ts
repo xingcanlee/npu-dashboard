@@ -127,3 +127,16 @@ export function formatPollingSummary(health?: {
   }
   return `活跃（每 ${dur}）`;
 }
+
+export function formatProxyRoute(route?: string, proxyUrl?: string): string {
+  switch (route) {
+    case 'env':
+      return proxyUrl ? `环境变量代理 (${proxyUrl})` : '环境变量代理';
+    case 'system':
+      return proxyUrl ? `系统代理 (${proxyUrl})` : '系统代理';
+    case 'direct':
+      return '直连';
+    default:
+      return '';
+  }
+}

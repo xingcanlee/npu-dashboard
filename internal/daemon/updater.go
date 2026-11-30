@@ -41,9 +41,11 @@ func (s *Server) notifyUpdateScheduler() {
 
 func (s *Server) syncUpdateSettingsLocked(cfg model.Settings) bool {
 	policy := normalizePolicyOrDefault(cfg.UpdatePolicy)
+	proxyMode := updater.NormalizeProxyMode(cfg.UpdateProxy)
 	ignored := updater.CleanVersion(cfg.IgnoredVersion)
-	changed := s.updateStatus.Policy != policy || s.updateStatus.IgnoredVersion != ignored
+	changed := s.updateStatus.Policy != policy || s.updateStatus.ProxyMode != proxyMode || s.updateStatus.IgnoredVersion != ignored
 	s.updateStatus.Policy = policy
+	s.updateStatus.ProxyMode = proxyMode
 	s.updateStatus.IgnoredVersion = ignored
 	s.updateStatus.CurrentVersion = updater.CleanVersion(model.AppVersion)
 	return changed
@@ -88,7 +90,9 @@ func (s *Server) broadcastUpdateStatusLocked() {
 // Concurrent callers coalesce onto the active request.
 func (s *Server) CheckUpdate(ctx context.Context) (updater.Status, error) {
 	s.updateMu.Lock()
-	s.syncUpdateSettingsLocked(s.console.Settings())
+	cfg := s.console.Settings()
+	s.syncUpdateSettingsLocked(cfg)
+	proxyMode := updater.NormalizeProxyMode(cfg.UpdateProxy)
 	if s.updateApplying {
 		st := cloneUpdateStatus(s.updateStatus)
 		s.updateMu.Unlock()
@@ -114,7 +118,7 @@ func (s *Server) CheckUpdate(ctx context.Context) (updater.Status, error) {
 
 	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
-	rel, err := updater.FetchLatest(checkCtx, "", model.AppVersion)
+	rel, trace, err := updater.FetchLatestWithProxy(checkCtx, "", model.AppVersion, proxyMode)
 
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
@@ -123,6 +127,10 @@ func (s *Server) CheckUpdate(ctx context.Context) (updater.Status, error) {
 	waiters := s.updateCheckWait
 	s.updateCheckWait = nil
 	nowStr := s.now().Format(time.RFC3339)
+	if trace.Route != "" {
+		s.updateStatus.LastProxyRoute = trace.Route
+		s.updateStatus.LastProxyURL = trace.ProxyURL
+	}
 
 	if err != nil {
 		s.updateStatus.State = updater.StateError
@@ -176,7 +184,9 @@ func (s *Server) IgnoreUpdateVersion(version string) (updater.Status, error) {
 // replacement binary can take over.
 func (s *Server) ApplyUpdate(ctx context.Context) (updater.Status, error) {
 	s.updateMu.Lock()
-	s.syncUpdateSettingsLocked(s.console.Settings())
+	cfg := s.console.Settings()
+	s.syncUpdateSettingsLocked(cfg)
+	proxyMode := updater.NormalizeProxyMode(cfg.UpdateProxy)
 	if s.updateApplying {
 		st := cloneUpdateStatus(s.updateStatus)
 		s.updateMu.Unlock()
@@ -201,9 +211,9 @@ func (s *Server) ApplyUpdate(ctx context.Context) (updater.Status, error) {
 	}()
 
 	if !hasRel || !rel.UpdateAvailable {
-		freshRel, err := updater.FetchLatest(ctx, "", model.AppVersion)
+		freshRel, trace, err := updater.FetchLatestWithProxy(ctx, "", model.AppVersion, proxyMode)
 		if err != nil {
-			s.setUpdateError(err)
+			s.setUpdateErrorWithTrace(err, trace)
 			return s.UpdateStatus(), err
 		}
 		rel = freshRel
@@ -211,6 +221,10 @@ func (s *Server) ApplyUpdate(ctx context.Context) (updater.Status, error) {
 		relCopy := rel
 		s.updateStatus.Release = &relCopy
 		s.updateStatus.LastCheckedAt = s.now().Format(time.RFC3339)
+		if trace.Route != "" {
+			s.updateStatus.LastProxyRoute = trace.Route
+			s.updateStatus.LastProxyURL = trace.ProxyURL
+		}
 		s.updateMu.Unlock()
 	}
 
@@ -239,10 +253,16 @@ func (s *Server) ApplyUpdate(ctx context.Context) (updater.Status, error) {
 
 	dlCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	binBytes, err := updater.DownloadAndExtract(dlCtx, rel, runtime.GOOS, runtime.GOARCH)
+	binBytes, dlTrace, err := updater.DownloadAndExtractWithProxy(dlCtx, rel, runtime.GOOS, runtime.GOARCH, proxyMode)
 	if err != nil {
-		s.setUpdateError(err)
+		s.setUpdateErrorWithTrace(err, dlTrace)
 		return s.UpdateStatus(), err
+	}
+	if dlTrace.Route != "" {
+		s.updateMu.Lock()
+		s.updateStatus.LastProxyRoute = dlTrace.Route
+		s.updateStatus.LastProxyURL = dlTrace.ProxyURL
+		s.updateMu.Unlock()
 	}
 
 	s.updateMu.Lock()
@@ -316,10 +336,18 @@ func (s *Server) ApplyUpdate(ctx context.Context) (updater.Status, error) {
 }
 
 func (s *Server) setUpdateError(err error) {
+	s.setUpdateErrorWithTrace(err, updater.ProxyTrace{})
+}
+
+func (s *Server) setUpdateErrorWithTrace(err error, trace updater.ProxyTrace) {
 	s.updateMu.Lock()
 	s.updateStatus.State = updater.StateError
 	s.updateStatus.LastError = err.Error()
 	s.updateStatus.Message = err.Error()
+	if trace.Route != "" {
+		s.updateStatus.LastProxyRoute = trace.Route
+		s.updateStatus.LastProxyURL = trace.ProxyURL
+	}
 	s.broadcastUpdateStatusLocked()
 	s.updateMu.Unlock()
 }

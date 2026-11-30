@@ -792,7 +792,9 @@ func (c *Console) SaveSettings(input model.Settings) (model.Settings, error) {
 		prev.IdleRefreshSeconds != saved.IdleRefreshSeconds ||
 		prev.Port != saved.Port ||
 		prev.MyKeywords != saved.MyKeywords ||
-		prev.DefaultKeyPath != saved.DefaultKeyPath {
+		prev.DefaultKeyPath != saved.DefaultKeyPath ||
+		prev.UpdatePolicy != saved.UpdatePolicy ||
+		prev.UpdateProxy != saved.UpdateProxy {
 		c.store.AddActivity("settings", "", "", "已更新面板设置")
 	}
 	return saved, nil

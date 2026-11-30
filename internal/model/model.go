@@ -7,7 +7,7 @@ package model
 // and Web UI. AppVersion can be overridden at link time via -ldflags -X.
 const AppName = "NPUDash"
 
-var AppVersion = "2.1.0"
+var AppVersion = "2.2.0"
 
 const (
 	DefaultRefreshSeconds     = 30
@@ -22,6 +22,10 @@ const (
 	UpdatePolicyNotify = "notify"
 	UpdatePolicyAuto   = "auto"
 	UpdatePolicyManual = "manual"
+
+	UpdateProxyAuto   = "auto"
+	UpdateProxySystem = "system"
+	UpdateProxyDirect = "direct"
 
 	DefaultMaxConcurrency     = 16
 	MinMaxConcurrency         = 1
@@ -78,6 +82,7 @@ type Settings struct {
 	Theme              string `json:"theme"`
 	DefaultKeyPath     string `json:"defaultKeyPath,omitempty"`
 	UpdatePolicy       string `json:"updatePolicy,omitempty"`
+	UpdateProxy        string `json:"updateProxy,omitempty"`
 	IgnoredVersion     string `json:"ignoredVersion,omitempty"`
 }
 

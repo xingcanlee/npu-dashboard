@@ -56,6 +56,8 @@ type ReleaseInfo struct {
 	AssetFound      bool   `json:"assetFound"`
 	UpdateAvailable bool   `json:"updateAvailable"`
 	CheckedAt       string `json:"checkedAt,omitempty"`
+	ProxyRoute      string `json:"proxyRoute,omitempty"`
+	ProxyURL        string `json:"proxyUrl,omitempty"`
 }
 
 // Status is the daemon's cached self-update state exposed to Web UI and SSE.
@@ -63,6 +65,9 @@ type Status struct {
 	State          string       `json:"state"`
 	CurrentVersion string       `json:"currentVersion"`
 	Policy         string       `json:"policy"`
+	ProxyMode      string       `json:"proxyMode"`
+	LastProxyRoute string       `json:"lastProxyRoute,omitempty"`
+	LastProxyURL   string       `json:"lastProxyUrl,omitempty"`
 	IgnoredVersion string       `json:"ignoredVersion,omitempty"`
 	Release        *ReleaseInfo `json:"release,omitempty"`
 	LastCheckedAt  string       `json:"lastCheckedAt,omitempty"`
@@ -189,15 +194,22 @@ func apiBaseURL() string {
 
 // FetchLatest queries GitHub Releases API (or NPUDASH_UPDATE_API_BASE) for the latest release.
 func FetchLatest(ctx context.Context, repo, currentVersion string) (ReleaseInfo, error) {
+	rel, _, err := FetchLatestWithProxy(ctx, repo, currentVersion, model.UpdateProxyAuto)
+	return rel, err
+}
+
+// FetchLatestWithProxy queries GitHub Releases API using the specified proxy mode
+// and returns the resolved release info alongside the proxy route trace.
+func FetchLatestWithProxy(ctx context.Context, repo, currentVersion, proxyMode string) (ReleaseInfo, ProxyTrace, error) {
 	repo = ResolveRepo(repo)
 	url := fmt.Sprintf("%s/repos/%s/releases/latest", apiBaseURL(), repo)
-	raw, err := HTTPGetBytes(ctx, url)
+	raw, trace, err := HTTPGetBytesWithProxy(ctx, url, proxyMode)
 	if err != nil {
-		return ReleaseInfo{}, err
+		return ReleaseInfo{}, trace, err
 	}
 	var payload githubReleasePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return ReleaseInfo{}, err
+		return ReleaseInfo{}, trace, err
 	}
 	latest := CleanVersion(payload.TagName)
 	current := CleanVersion(currentVersion)
@@ -227,18 +239,29 @@ func FetchLatest(ctx context.Context, repo, currentVersion string) (ReleaseInfo,
 		AssetFound:      assetURL != "",
 		UpdateAvailable: updateAvail,
 		CheckedAt:       model.Now(),
-	}, nil
+		ProxyRoute:      trace.Route,
+		ProxyURL:        trace.ProxyURL,
+	}, trace, nil
 }
 
 // HTTPGetBytes performs a GET request with User-Agent and optional GITHUB_TOKEN auth.
 func HTTPGetBytes(ctx context.Context, url string) ([]byte, error) {
+	data, _, err := HTTPGetBytesWithProxy(ctx, url, model.UpdateProxyAuto)
+	return data, err
+}
+
+// HTTPGetBytesWithProxy performs a GET request using the specified proxy mode
+// and returns the response bytes together with the proxy route trace.
+func HTTPGetBytesWithProxy(ctx context.Context, url, proxyMode string) ([]byte, ProxyTrace, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	client := &http.Client{Timeout: 60 * time.Second}
+	client, getTrace, cleanup := newProxyHTTPClient(proxyMode, 60*time.Second)
+	defer cleanup()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, getTrace(), err
 	}
 	req.Header.Set("User-Agent", "npudash/"+model.AppVersion)
 	req.Header.Set("Accept", "application/vnd.github+json")
@@ -246,20 +269,22 @@ func HTTPGetBytes(ctx context.Context, url string) ([]byte, error) {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	resp, err := client.Do(req)
+	trace := getTrace()
 	if err != nil {
-		return nil, err
+		return nil, trace, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("未找到已发布的 Release（HTTP 404: %s）", url)
+		return nil, trace, fmt.Errorf("未找到已发布的 Release（HTTP 404: %s）", url)
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("GitHub API 请求受限 (HTTP %d)，可稍后重试或配置 GITHUB_TOKEN", resp.StatusCode)
+		return nil, trace, fmt.Errorf("GitHub API 请求受限 (HTTP %d)，可稍后重试或配置 GITHUB_TOKEN", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, url)
+		return nil, trace, fmt.Errorf("HTTP %d (%s)", resp.StatusCode, url)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	return data, trace, err
 }
 
 // VerifyChecksum verifies the SHA-256 hash of data against a checksums.txt file.
@@ -323,31 +348,42 @@ func ExtractBinaryFromArchive(assetName string, data []byte, binName string) ([]
 // DownloadAndExtract downloads the release archive for goos/goarch, verifies its
 // checksum when checksums.txt is available, and returns the extracted binary bytes.
 func DownloadAndExtract(ctx context.Context, rel ReleaseInfo, goos, goarch string) ([]byte, error) {
+	data, _, err := DownloadAndExtractWithProxy(ctx, rel, goos, goarch, model.UpdateProxyAuto)
+	return data, err
+}
+
+// DownloadAndExtractWithProxy downloads the release archive and checksum file
+// using the specified proxy mode, verifies the checksum, and extracts the binary.
+func DownloadAndExtractWithProxy(ctx context.Context, rel ReleaseInfo, goos, goarch, proxyMode string) ([]byte, ProxyTrace, error) {
 	if rel.AssetURL == "" {
-		return nil, fmt.Errorf("Release %s 中未找到当前平台产物 %s", rel.TagName, ExpectedAssetName(goos, goarch))
+		return nil, ProxyTrace{}, fmt.Errorf("Release %s 中未找到当前平台产物 %s", rel.TagName, ExpectedAssetName(goos, goarch))
 	}
 	assetName := rel.AssetName
 	if assetName == "" {
 		assetName = ExpectedAssetName(goos, goarch)
 	}
-	archiveBytes, err := HTTPGetBytes(ctx, rel.AssetURL)
+	archiveBytes, trace, err := HTTPGetBytesWithProxy(ctx, rel.AssetURL, proxyMode)
 	if err != nil {
-		return nil, fmt.Errorf("下载更新包失败: %w", err)
+		return nil, trace, fmt.Errorf("下载更新包失败: %w", err)
 	}
 	if rel.ChecksumURL != "" {
-		csBytes, csErr := HTTPGetBytes(ctx, rel.ChecksumURL)
+		csBytes, csTrace, csErr := HTTPGetBytesWithProxy(ctx, rel.ChecksumURL, proxyMode)
+		if csTrace.Route != "" {
+			trace = csTrace
+		}
 		if csErr != nil {
-			return nil, fmt.Errorf("下载校验文件失败: %w", csErr)
+			return nil, trace, fmt.Errorf("下载校验文件失败: %w", csErr)
 		}
 		if err := VerifyChecksum(assetName, archiveBytes, string(csBytes)); err != nil {
-			return nil, err
+			return nil, trace, err
 		}
 	}
 	binName := "npudash"
 	if goos == "windows" {
 		binName = "npudash.exe"
 	}
-	return ExtractBinaryFromArchive(assetName, archiveBytes, binName)
+	bin, err := ExtractBinaryFromArchive(assetName, archiveBytes, binName)
+	return bin, trace, err
 }
 
 // WriteBinaryAtomic atomically writes data to dest, renaming an active Windows

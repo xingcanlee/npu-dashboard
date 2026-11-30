@@ -47,6 +47,7 @@ func defaultSettings() model.Settings {
 		MaxConcurrency:     model.DefaultMaxConcurrency,
 		Theme:              "auto",
 		UpdatePolicy:       model.UpdatePolicyNotify,
+		UpdateProxy:        model.UpdateProxyAuto,
 	}
 }
 
@@ -226,6 +227,7 @@ func (s *Store) normalize() {
 	normalizeIdlePolling(&s.cfg.Settings)
 	normalizeConcurrency(&s.cfg.Settings)
 	normalizeUpdatePolicy(&s.cfg.Settings)
+	normalizeUpdateProxy(&s.cfg.Settings)
 	if s.cfg.Settings.Port != 0 && (s.cfg.Settings.Port < 1024 || s.cfg.Settings.Port > 65535) {
 		s.cfg.Settings.Port = 0
 	}
@@ -299,6 +301,17 @@ func normalizeUpdatePolicy(in *model.Settings) {
 		in.UpdatePolicy = model.UpdatePolicyNotify
 	}
 	in.IgnoredVersion = strings.TrimPrefix(strings.TrimSpace(in.IgnoredVersion), "v")
+}
+
+func normalizeUpdateProxy(in *model.Settings) {
+	switch strings.ToLower(strings.TrimSpace(in.UpdateProxy)) {
+	case model.UpdateProxySystem:
+		in.UpdateProxy = model.UpdateProxySystem
+	case model.UpdateProxyDirect:
+		in.UpdateProxy = model.UpdateProxyDirect
+	default:
+		in.UpdateProxy = model.UpdateProxyAuto
+	}
 }
 
 func (s *Store) saveLocked() error {

@@ -520,6 +520,9 @@ func TestDaemonUpdateEndpointsAndManualPolicy(t *testing.T) {
 	if stResp.Data.Policy != model.UpdatePolicyNotify {
 		t.Fatalf("default update policy = %q, want notify", stResp.Data.Policy)
 	}
+	if stResp.Data.ProxyMode != model.UpdateProxyAuto {
+		t.Fatalf("default update proxyMode = %q, want auto", stResp.Data.ProxyMode)
+	}
 
 	// Set policy to manual and run update scheduler briefly: must make 0 background HTTP hits.
 	cfg := srv.console.Settings()
@@ -566,6 +569,36 @@ func TestDaemonUpdateEndpointsAndManualPolicy(t *testing.T) {
 	_ = json.Unmarshal(ignRec.Body.Bytes(), &stResp)
 	if stResp.Data.IgnoredVersion != "9.9.9" {
 		t.Fatalf("ignoredVersion = %q, want 9.9.9", stResp.Data.IgnoredVersion)
+	}
+	if stResp.Data.LastProxyRoute == "" {
+		t.Fatalf("expected non-empty LastProxyRoute after check, got %+v", stResp.Data)
+	}
+
+	// Saving updateProxy via PUT /api/settings immediately takes effect on GET /api/update and next check.
+	putProxyReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:47821/api/settings", bytes.NewBufferString(`{"refreshSeconds":30,"theme":"auto","updatePolicy":"manual","updateProxy":"direct"}`))
+	putProxyRec := httptest.NewRecorder()
+	handler.ServeHTTP(putProxyRec, putProxyReq)
+	if putProxyRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings updateProxy status = %d body=%s", putProxyRec.Code, putProxyRec.Body.String())
+	}
+	getUpdReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:47821/api/update", nil)
+	getUpdRec := httptest.NewRecorder()
+	handler.ServeHTTP(getUpdRec, getUpdReq)
+	if err := json.Unmarshal(getUpdRec.Body.Bytes(), &stResp); err != nil || stResp.Data.ProxyMode != model.UpdateProxyDirect {
+		t.Fatalf("expected proxyMode=direct immediately after saving settings, got %+v (err=%v)", stResp.Data, err)
+	}
+
+	// Even with HTTPS_PROXY set, direct mode must ignore it and report LastProxyRoute=direct.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	chkDirectReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:47821/api/update/check", nil)
+	chkDirectRec := httptest.NewRecorder()
+	handler.ServeHTTP(chkDirectRec, chkDirectReq)
+	if chkDirectRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/update/check in direct mode status = %d body=%s", chkDirectRec.Code, chkDirectRec.Body.String())
+	}
+	if err := json.Unmarshal(chkDirectRec.Body.Bytes(), &stResp); err != nil || stResp.Data.LastProxyRoute != updater.ProxyRouteDirect {
+		t.Fatalf("expected lastProxyRoute=direct, got %+v (err=%v)", stResp.Data, err)
 	}
 }
 

@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import { ArrowRight, Download, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import type { UpdateStatus } from '../types';
-import { formatRelativeTime } from '../utils';
+import { formatProxyRoute, formatRelativeTime } from '../utils';
 import { ModalDialog } from './ui';
 
 function isSafeURL(raw: string): boolean {
@@ -199,7 +199,7 @@ export function UpdateModal({
   onIgnore: (version: string) => void;
 }) {
   const rel = status?.release;
-  const current = status?.currentVersion || rel?.currentVersion || '2.1.0';
+  const current = status?.currentVersion || rel?.currentVersion || '2.2.0';
   const latest = rel?.latestVersion;
   const updateAvail = Boolean(rel?.updateAvailable);
   const busy =
@@ -216,6 +216,7 @@ export function UpdateModal({
     if (Number.isNaN(dt.getTime())) return rel.publishedAt;
     return dt.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
   }, [rel?.publishedAt]);
+  const proxyRouteText = formatProxyRoute(status?.lastProxyRoute, status?.lastProxyUrl);
 
   return (
     <ModalDialog
@@ -226,8 +227,10 @@ export function UpdateModal({
       title={updateAvail ? `发现新版本 v${latest}` : '版本与更新说明'}
       description={
         rel
-          ? `发布日期 ${publishedText || '未知'} · 上次检查 ${formatRelativeTime(status?.lastCheckedAt)}`
-          : '检查并应用来自 GitHub Releases 的最新版本'
+          ? `发布日期 ${publishedText || '未知'} · 上次检查 ${formatRelativeTime(status?.lastCheckedAt)}${proxyRouteText ? ` · ${proxyRouteText}` : ''}`
+          : proxyRouteText
+            ? `检查并应用来自 GitHub Releases 的最新版本 · ${proxyRouteText}`
+            : '检查并应用来自 GitHub Releases 的最新版本'
       }
       maxWidth="max-w-xl"
     >

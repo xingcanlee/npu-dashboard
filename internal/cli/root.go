@@ -17,6 +17,7 @@ import (
 	"npu-dashboard/internal/daemon"
 	"npu-dashboard/internal/draft"
 	"npu-dashboard/internal/model"
+	"npu-dashboard/internal/updater"
 )
 
 // App holds global CLI runtime flags and IO streams.
@@ -132,6 +133,20 @@ func (a *App) resolveDaemonPort(explicit int, changed bool) int {
 		}
 	}
 	return daemon.DefaultPort
+}
+
+func (a *App) resolveUpdateProxy(explicit string, changed bool) string {
+	if changed {
+		return updater.NormalizeProxyMode(explicit)
+	}
+	if cfgPath, _, err := a.resolveConfigPaths(); err == nil {
+		if _, statErr := os.Stat(cfgPath); statErr == nil {
+			if store, sErr := config.NewStore(cfgPath); sErr == nil {
+				return updater.NormalizeProxyMode(store.Settings().UpdateProxy)
+			}
+		}
+	}
+	return model.UpdateProxyAuto
 }
 
 func (a *App) openDirect() (*console.Console, *draft.Store, string, error) {

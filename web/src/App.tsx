@@ -20,7 +20,7 @@ import { OverviewPage } from './components/OverviewPage';
 import { UpdateModal } from './components/UpdateModal';
 import { ModalDialog } from './components/ui';
 import type { BootstrapPayload, DeviceInput, DeviceStatus, DeviceView, HealthStatus, UpdateStatus } from './types';
-import { cn, formatPollingSummary, formatRelativeTime } from './utils';
+import { cn, formatPollingSummary, formatProxyRoute, formatRelativeTime } from './utils';
 
 type Page = 'overview' | 'idle' | 'batch' | 'settings';
 
@@ -353,14 +353,23 @@ export function App() {
     try {
       const next = await api.checkUpdate();
       setData((prev) => (prev ? { ...prev, update: next } : prev));
+      const routeText = formatProxyRoute(next.lastProxyRoute, next.lastProxyUrl);
       if (next.release?.updateAvailable) {
         setUpdateModalOpen(true);
       } else {
-        notify(`当前已是最新版本 v${next.currentVersion}`);
+        notify(
+          routeText
+            ? `当前已是最新版本 v${next.currentVersion}（${routeText}）`
+            : `当前已是最新版本 v${next.currentVersion}`,
+        );
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       notify(msg, true);
+      api
+        .updateStatus()
+        .then((st) => setData((prev) => (prev ? { ...prev, update: st } : prev)))
+        .catch(() => {});
       setUpdateModalOpen(true);
     } finally {
       setCheckingUpdate(false);

@@ -10,6 +10,7 @@ import (
 
 	"npu-dashboard/internal/model"
 	"npu-dashboard/internal/skillinstall"
+	"npu-dashboard/internal/updater"
 )
 
 func (a *App) cmdSettings() *cobra.Command {
@@ -42,14 +43,14 @@ func (a *App) cmdSettings() *cobra.Command {
 				}
 			}
 			return a.emitSuccess(st, func(w io.Writer) {
-				fmt.Fprintf(w, "端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 我的关键词=%q | 默认密钥=%q\n",
-					effectivePortDisplay(st.Port), st.RefreshSeconds, effectiveConcurrencyDisplay(st.MaxConcurrency), st.Theme, st.MyKeywords, st.DefaultKeyPath)
+				fmt.Fprintf(w, "端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 更新代理=%s | 我的关键词=%q | 默认密钥=%q\n",
+					effectivePortDisplay(st.Port), st.RefreshSeconds, effectiveConcurrencyDisplay(st.MaxConcurrency), st.Theme, updater.NormalizeProxyMode(st.UpdateProxy), st.MyKeywords, st.DefaultKeyPath)
 			})
 		},
 	}
 
 	var refreshSec, port, maxConcurrency int
-	var myKeywords, theme, defaultKey string
+	var myKeywords, theme, defaultKey, updateProxy string
 	setCmd := &cobra.Command{
 		Use:   "set",
 		Short: "更新设置",
@@ -92,6 +93,9 @@ func (a *App) cmdSettings() *cobra.Command {
 			if cCmd.Flags().Changed("default-key") {
 				cur.DefaultKeyPath = defaultKey
 			}
+			if cCmd.Flags().Changed("update-proxy") {
+				cur.UpdateProxy = updateProxy
+			}
 
 			var saved model.Settings
 			if a.Direct {
@@ -113,8 +117,8 @@ func (a *App) cmdSettings() *cobra.Command {
 				}
 			}
 			return a.emitSuccess(saved, func(w io.Writer) {
-				fmt.Fprintf(w, "已保存设置: 端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 我的关键词=%q\n",
-					effectivePortDisplay(saved.Port), saved.RefreshSeconds, effectiveConcurrencyDisplay(saved.MaxConcurrency), saved.Theme, saved.MyKeywords)
+				fmt.Fprintf(w, "已保存设置: 端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 更新代理=%s | 我的关键词=%q\n",
+					effectivePortDisplay(saved.Port), saved.RefreshSeconds, effectiveConcurrencyDisplay(saved.MaxConcurrency), saved.Theme, updater.NormalizeProxyMode(saved.UpdateProxy), saved.MyKeywords)
 			})
 		},
 	}
@@ -124,6 +128,7 @@ func (a *App) cmdSettings() *cobra.Command {
 	setCmd.Flags().StringVar(&myKeywords, "my-keywords", "", "识别“我的任务”关键词（逗号分隔）")
 	setCmd.Flags().StringVar(&theme, "theme", "auto", "外观主题 (auto|light|dark)")
 	setCmd.Flags().StringVar(&defaultKey, "default-key", "", "默认 SSH 私钥路径")
+	setCmd.Flags().StringVar(&updateProxy, "update-proxy", model.UpdateProxyAuto, "更新代理模式 (auto|system|direct)")
 
 	cmd.AddCommand(getCmd, setCmd)
 	return cmd

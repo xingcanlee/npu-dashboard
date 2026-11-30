@@ -19,7 +19,7 @@ import (
 )
 
 func (a *App) cmdUpdate() *cobra.Command {
-	var repo string
+	var repo, proxyFlag string
 	var checkOnly bool
 	var applyStaged, targetPath string
 	var waitPID, restartPort int
@@ -28,22 +28,28 @@ func (a *App) cmdUpdate() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "update",
 		Short: "从 GitHub Releases 检查并自更新 npudash 与已安装的 Skill",
-		RunE: func(_ *cobra.Command, _ []string) error {
+		RunE: func(cCmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(applyStaged) != "" {
 				return a.runApplyStaged(applyStaged, targetPath, waitPID, restartDaemon, restartPort)
 			}
 
 			repo = updater.ResolveRepo(repo)
+			proxyMode := a.resolveUpdateProxy(proxyFlag, cCmd.Flags().Changed("proxy"))
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 
-			rel, err := updater.FetchLatest(ctx, repo, model.AppVersion)
+			rel, trace, err := updater.FetchLatestWithProxy(ctx, repo, model.AppVersion, proxyMode)
 			if err != nil {
-				return newCLIError("network", err.Error(), "可确认 GitHub Release 已发布，或通过 NPUDASH_REPO / GITHUB_TOKEN 配置仓库与凭据", err)
+				hint := "可确认 GitHub Release 已发布，或通过 NPUDASH_REPO / GITHUB_TOKEN / --proxy 配置仓库、凭据与代理"
+				if routeText := updater.FormatProxyRoute(trace.Route, trace.ProxyURL); routeText != "" {
+					hint = fmt.Sprintf("本次连接方式: %s；%s", routeText, hint)
+				}
+				return newCLIError("network", err.Error(), hint, err)
 			}
 			upToDate := !rel.UpdateAvailable
 
 			if checkOnly || upToDate {
+				routeText := updater.FormatProxyRoute(trace.Route, trace.ProxyURL)
 				return a.emitSuccess(map[string]any{
 					"repo":       rel.Repo,
 					"current":    rel.CurrentVersion,
@@ -51,15 +57,22 @@ func (a *App) cmdUpdate() *cobra.Command {
 					"upToDate":   upToDate,
 					"assetName":  rel.AssetName,
 					"assetFound": rel.AssetFound,
+					"proxyMode":  proxyMode,
+					"proxyRoute": trace.Route,
+					"proxyUrl":   trace.ProxyURL,
 					"release":    rel,
 				}, func(w io.Writer) {
 					if upToDate {
-						fmt.Fprintf(w, "当前已是最新版本 v%s\n", rel.CurrentVersion)
+						fmt.Fprintf(w, "当前已是最新版本 v%s", rel.CurrentVersion)
 					} else {
-						fmt.Fprintf(w, "发现新版本 v%s（当前 v%s），运行 npudash update 即可升级\n", rel.LatestVersion, rel.CurrentVersion)
-						if rel.Body != "" {
-							fmt.Fprintf(w, "\n更新内容:\n%s\n", rel.Body)
-						}
+						fmt.Fprintf(w, "发现新版本 v%s（当前 v%s），运行 npudash update 即可升级", rel.LatestVersion, rel.CurrentVersion)
+					}
+					if routeText != "" {
+						fmt.Fprintf(w, "（连接方式: %s）", routeText)
+					}
+					fmt.Fprintln(w)
+					if !upToDate && rel.Body != "" {
+						fmt.Fprintf(w, "\n更新内容:\n%s\n", rel.Body)
 					}
 				})
 			}
@@ -68,9 +81,16 @@ func (a *App) cmdUpdate() *cobra.Command {
 				return newCLIError("not_found", fmt.Sprintf("Release %s 中未找到当前平台产物 %s", rel.TagName, rel.AssetName), "", nil)
 			}
 
-			newBin, err := updater.DownloadAndExtract(ctx, rel, runtime.GOOS, runtime.GOARCH)
+			newBin, dlTrace, err := updater.DownloadAndExtractWithProxy(ctx, rel, runtime.GOOS, runtime.GOARCH, proxyMode)
+			if dlTrace.Route != "" {
+				trace = dlTrace
+			}
 			if err != nil {
-				return newCLIError("network", err.Error(), "", err)
+				hint := ""
+				if routeText := updater.FormatProxyRoute(trace.Route, trace.ProxyURL); routeText != "" {
+					hint = "本次连接方式: " + routeText
+				}
+				return newCLIError("network", err.Error(), hint, err)
 			}
 
 			exe, err := os.Executable()
@@ -106,6 +126,7 @@ func (a *App) cmdUpdate() *cobra.Command {
 				_, _ = daemon.StartBackground(exe, cfgPath, cfgDir, prevPort)
 			}
 
+			routeText := updater.FormatProxyRoute(trace.Route, trace.ProxyURL)
 			return a.emitSuccess(map[string]any{
 				"updated":      true,
 				"from":         rel.CurrentVersion,
@@ -113,9 +134,15 @@ func (a *App) cmdUpdate() *cobra.Command {
 				"binPath":      exe,
 				"syncedSkills": syncedTargets,
 				"restarted":    wasRunning,
+				"proxyMode":    proxyMode,
+				"proxyRoute":   trace.Route,
+				"proxyUrl":     trace.ProxyURL,
 				"release":      rel,
 			}, func(w io.Writer) {
 				fmt.Fprintf(w, "已更新 npudash: v%s -> v%s (%s)\n", rel.CurrentVersion, rel.LatestVersion, exe)
+				if routeText != "" {
+					fmt.Fprintf(w, "本次连接方式: %s\n", routeText)
+				}
 				if len(syncedTargets) > 0 {
 					fmt.Fprintf(w, "已同步更新 %d 个 Agent Skill 目录\n", len(syncedTargets))
 				}
@@ -124,6 +151,7 @@ func (a *App) cmdUpdate() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&repo, "repo", "", "GitHub 仓库 (owner/repo)，默认 xingcanlee/npu-dashboard")
+	cmd.Flags().StringVar(&proxyFlag, "proxy", "", "代理配置 (auto|system|direct)，默认读取设置或 auto")
 	cmd.Flags().BoolVar(&checkOnly, "check", false, "仅检查是否有新版本，不下载或替换")
 	cmd.Flags().StringVar(&applyStaged, "apply-staged", "", "内部参数：从暂存文件完成自更新")
 	cmd.Flags().StringVar(&targetPath, "target", "", "内部参数：目标二进制路径")

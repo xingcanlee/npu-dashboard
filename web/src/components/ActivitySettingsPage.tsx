@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Copy, FileText, KeyRound, RefreshCw, Save, Terminal } from 'lucide-react';
 import { api } from '../api';
 import type { Activity, HealthStatus, Settings, SSHKey, UpdateStatus } from '../types';
-import { collapseActivities, formatPollingDuration, formatPollingSummary, formatRelativeTime } from '../utils';
+import { collapseActivities, formatPollingDuration, formatPollingSummary, formatProxyRoute, formatRelativeTime } from '../utils';
 import { BaseSelect, type SelectOption } from './ui';
 
 const ACTIVE_INTERVAL_OPTIONS: SelectOption[] = [
@@ -35,6 +35,12 @@ const UPDATE_POLICY_OPTIONS: SelectOption[] = [
   { value: 'notify', label: '自动检查并提示（推荐）' },
   { value: 'auto', label: '空闲时自动更新' },
   { value: 'manual', label: '仅手动检查' },
+];
+
+const UPDATE_PROXY_OPTIONS: SelectOption[] = [
+  { value: 'auto', label: '自动（默认）' },
+  { value: 'system', label: '使用系统代理' },
+  { value: 'direct', label: '不使用代理' },
 ];
 
 const CONCURRENCY_OPTIONS: SelectOption[] = [
@@ -127,6 +133,15 @@ export function ActivitySettingsPage({
     }
     return [{ value: maxConcurrencyValue, label: `${maxConcurrencyValue} 路（当前）` }, ...CONCURRENCY_OPTIONS];
   }, [maxConcurrencyValue]);
+
+  const updateProxyValue = form.updateProxy || 'auto';
+  const proxyDescription =
+    updateProxyValue === 'system'
+      ? '按当前 Windows 用户的系统代理和绕过规则连接；检查版本、下载更新包和校验文件共用此设置。'
+      : updateProxyValue === 'direct'
+        ? '始终直连，不使用任何环境变量或系统代理；检查版本、下载更新包和校验文件共用此设置。'
+        : '优先使用环境变量中的代理规则并遵守 NO_PROXY；未配置时使用 Windows 系统代理，否则直连。检查版本、下载更新包和校验文件共用此设置。';
+  const proxyRouteText = formatProxyRoute(updateStatus?.lastProxyRoute, updateStatus?.lastProxyUrl);
 
   const handleSave = async () => {
     setSaving(true);
@@ -279,6 +294,19 @@ export function ActivitySettingsPage({
             版本检查默认每隔 6 小时静默运行一次；并发数控制全量巡检与批量操作同时连接的主机上限（1–64）。
           </p>
 
+          <div>
+            <label className="font-medium">代理配置</label>
+            <div className="mt-1">
+              <BaseSelect
+                className="w-full"
+                value={updateProxyValue}
+                onValueChange={(v) => updateForm({ updateProxy: v })}
+                options={UPDATE_PROXY_OPTIONS}
+              />
+            </div>
+            <p className="mt-1 text-[13px] text-[var(--text-muted)]">{proxyDescription}</p>
+          </div>
+
           <div className="pt-1">
             <button
               disabled={saving}
@@ -337,7 +365,7 @@ export function ActivitySettingsPage({
               )}
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[var(--text-muted)]">
-              <span>
+              <span className="break-all">
                 {updateStatus?.lastError
                   ? updateStatus.lastError
                   : `上次检查: ${formatRelativeTime(updateStatus?.lastCheckedAt)}`}
@@ -354,6 +382,14 @@ export function ActivitySettingsPage({
                 </span>
               )}
             </div>
+            {proxyRouteText && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                <span>本次连接方式: {proxyRouteText}</span>
+                {updateStatus?.lastError && updateStatus?.lastCheckedAt && (
+                  <span>上次检查: {formatRelativeTime(updateStatus.lastCheckedAt)}</span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

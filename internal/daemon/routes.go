@@ -59,7 +59,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/update/check", func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.CheckUpdate(r.Context())
 		if err != nil {
-			writeAPIError(w, http.StatusBadGateway, "network", err.Error(), "可确认当前网络可访问 GitHub Releases，或稍后重试")
+			writeAPIError(w, http.StatusBadGateway, "network", err.Error(), "可检查「设置」中的代理配置，确认当前网络可访问 GitHub Releases 后重试")
 			return
 		}
 		writeJSON(w, http.StatusOK, st)

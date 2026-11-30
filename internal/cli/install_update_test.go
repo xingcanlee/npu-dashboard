@@ -147,12 +147,23 @@ func TestUpdateChecksumArchiveAndApplyStaged(t *testing.T) {
 	t.Setenv("NPUDASH_UPDATE_API_BASE", srv.URL)
 
 	cfgPath := filepath.Join(t.TempDir(), "npu-console.json")
+	proxySetOut, _, err := runCLI(t, cfgPath, "settings", "set", "--update-proxy", "direct", "--json")
+	if err != nil {
+		t.Fatalf("settings set --update-proxy failed: %v out=%s", err, proxySetOut)
+	}
+	if !strings.Contains(proxySetOut, `"updateProxy": "direct"`) {
+		t.Fatalf("expected updateProxy=direct in settings output, got: %s", proxySetOut)
+	}
+
 	checkOut, _, err := runCLI(t, cfgPath, "update", "--check", "--json")
 	if err != nil {
 		t.Fatalf("update --check failed: %v out=%s", err, checkOut)
 	}
 	if !strings.Contains(checkOut, `"latest": "2.5.0"`) || !strings.Contains(checkOut, "测试 Release Note") {
 		t.Fatalf("update --check missing release notes metadata: %s", checkOut)
+	}
+	if !strings.Contains(checkOut, `"proxyMode": "direct"`) || !strings.Contains(checkOut, `"proxyRoute": "direct"`) {
+		t.Fatalf("update --check missing proxy route metadata: %s", checkOut)
 	}
 
 	// Test --apply-staged replaces target binary and cleans staged file.

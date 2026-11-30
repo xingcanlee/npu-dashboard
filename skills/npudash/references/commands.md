@@ -29,7 +29,7 @@ On failure (non-zero exit code):
 ### Install, Update, Daemon & Web UI
 - `npudash install [--providers agents,antigravity,...] [--project] [--skip-bin] [--no-path] [--start] [--port 47821] [--yes] [--json]` — One-stop install of `npudash` binary, User PATH entry, and Agent Skills.
 - `npudash uninstall [--purge-config] [--project] [--json]` — Stop daemon, remove User PATH entry, remove binary and managed Agent Skills.
-- `npudash update [--repo xingcanlee/npu-dashboard] [--check] [--json]` — Self-update binary (SHA256 verified) and sync installed Skills.
+- `npudash update [--repo xingcanlee/npu-dashboard] [--proxy auto|system|direct] [--check] [--json]` — Self-update binary (SHA256 verified) and sync installed Skills.
 - `npudash start [--port 47821] [--json]` — Start background daemon (idempotent).
 - `npudash stop [--json]` — Gracefully stop the background daemon.
 - `npudash status [--json]` — Show daemon PID, listen address, version, and uptime.
@@ -63,7 +63,7 @@ On failure (non-zero exit code):
 
 ### Settings, Activity & Skills
 - `npudash settings get [--json]`
-- `npudash settings set [--port 47821] [--refresh-seconds 30] [--concurrency 16] [--my-keywords "alice,bob"] [--theme auto|light|dark] [--default-key <path>] [--json]`
+- `npudash settings set [--port 47821] [--refresh-seconds 30] [--concurrency 16] [--my-keywords "alice,bob"] [--theme auto|light|dark] [--default-key <path>] [--update-proxy auto|system|direct] [--json]`
 - `npudash activity [--limit 50] [--json]`
 - `npudash skill install [--target agents|claude|codex|cursor|antigravity|project] [--dir <path>] [--force] [--json]`
 - `npudash skill status [--target ...] [--dir <path>] [--all] [--json]`

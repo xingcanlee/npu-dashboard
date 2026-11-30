@@ -114,6 +114,7 @@ func NewServer(c *console.Console, ds *draft.Store, configPath, token string) *S
 			State:          updater.StateIdle,
 			CurrentVersion: model.AppVersion,
 			Policy:         normalizePolicyOrDefault(cfg.UpdatePolicy),
+			ProxyMode:      updater.NormalizeProxyMode(cfg.UpdateProxy),
 			IgnoredVersion: cfg.IgnoredVersion,
 		},
 		updateNotifyCh: make(chan struct{}, 1),

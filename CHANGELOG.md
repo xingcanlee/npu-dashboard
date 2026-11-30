@@ -2,6 +2,13 @@
 
 All notable changes to **NPUDash (`npudash`)** will be documented in this file.
 
+## [v2.2.0] - 2026-11-30
+
+### 新增更新代理配置与 Windows 系统代理支持
+- **「设置」新增代理配置下拉框**：支持 **自动（默认）**、**使用系统代理**、**不使用代理** 三种模式；其中「自动」优先遵守环境变量代理（`HTTP_PROXY` / `HTTPS_PROXY`）与 `NO_PROXY`，环境变量未指定代理规则时自动读取当前 Windows 用户的系统代理（支持 `ProxyServer` / `ProxyOverride` 绕过规则及 PAC / WPAD），系统也未配置时直连。
+- **全更新链路共用并实时生效**：检查版本、下载更新包与下载 `checksums.txt` 校验文件共用同一套代理配置，保存设置后下次检查立即生效（无需重启后台），并在设置页「版本与更新」、更新弹窗及 CLI 输出中显示本次实际连接方式（环境变量代理 / 系统代理 / 直连，且对代理凭据脱敏）。
+- **新增 CLI 代理参数**：支持 `npudash settings set --update-proxy <auto|system|direct>` 持久化配置与 `npudash update --proxy <auto|system|direct>` 临时覆盖，并在 `--json` 输出中返回 `proxyMode`、`proxyRoute` 与 `proxyUrl`。
+
 ## [v2.1.0] - 2026-11-30
 
 ### 性能优化与体验升级（面向 60+ 节点集群）

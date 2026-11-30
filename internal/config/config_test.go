@@ -491,3 +491,39 @@ func TestConcurrencyNormalizationAndBatchPersistence(t *testing.T) {
 		t.Fatalf("d2 state = %+v", got2)
 	}
 }
+
+func TestUpdateProxySettingsDefaultNormalizationAndPersistence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "npu-console.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Settings().UpdateProxy; got != model.UpdateProxyAuto {
+		t.Fatalf("default UpdateProxy = %q, want %q", got, model.UpdateProxyAuto)
+	}
+
+	saved, err := store.SaveSettings(model.Settings{RefreshSeconds: 30, Theme: "auto", UpdateProxy: "invalid-mode"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.UpdateProxy != model.UpdateProxyAuto {
+		t.Fatalf("invalid UpdateProxy normalized to %q, want %q", saved.UpdateProxy, model.UpdateProxyAuto)
+	}
+
+	for _, mode := range []string{model.UpdateProxySystem, model.UpdateProxyDirect, model.UpdateProxyAuto} {
+		saved, err = store.SaveSettings(model.Settings{RefreshSeconds: 30, Theme: "auto", UpdateProxy: mode})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.UpdateProxy != mode {
+			t.Fatalf("saved UpdateProxy = %q, want %q", saved.UpdateProxy, mode)
+		}
+		reloaded, err := NewStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := reloaded.Settings().UpdateProxy; got != mode {
+			t.Fatalf("reloaded UpdateProxy = %q, want %q", got, mode)
+		}
+	}
+}

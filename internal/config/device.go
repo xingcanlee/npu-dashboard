@@ -185,6 +185,7 @@ func (s *Store) SaveSettings(in model.Settings) (model.Settings, error) {
 	normalizeIdlePolling(&in)
 	normalizeConcurrency(&in)
 	normalizeUpdatePolicy(&in)
+	normalizeUpdateProxy(&in)
 	if in.Port != 0 && (in.Port < 1024 || in.Port > 65535) {
 		return model.Settings{}, errors.New("后台端口必须在 1024–65535 之间（或设为 0 使用默认端口）")
 	}
