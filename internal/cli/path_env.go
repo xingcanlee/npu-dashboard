@@ -57,6 +57,8 @@ func pathsEqual(a, b string, foldCase bool) bool {
 	ca := filepath.Clean(strings.Trim(strings.TrimSpace(a), `"`))
 	cb := filepath.Clean(strings.Trim(strings.TrimSpace(b), `"`))
 	if foldCase {
+		ca = strings.TrimRight(ca, `\/`)
+		cb = strings.TrimRight(cb, `\/`)
 		return strings.EqualFold(ca, cb)
 	}
 	return ca == cb
