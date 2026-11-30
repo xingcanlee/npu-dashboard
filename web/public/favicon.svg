@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <style>
+    .bg { fill: #18181b; }
+    .fg { fill: #ffffff; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #f4f4f5; }
+      .fg { fill: #18181b; }
+    }
+  </style>
+  <rect class="bg" width="32" height="32" rx="8" />
+  <rect class="fg" x="6.5" y="6.5" width="7.75" height="7.75" rx="1.75" opacity="0.96" />
+  <rect class="fg" x="17.75" y="6.5" width="7.75" height="7.75" rx="1.75" opacity="0.76" />
+  <rect class="fg" x="6.5" y="17.75" width="7.75" height="7.75" rx="1.75" opacity="0.50" />
+  <rect class="fg" x="17.75" y="17.75" width="7.75" height="7.75" rx="1.75" opacity="0.50" />
+</svg>

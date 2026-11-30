@@ -1,0 +1,18 @@
+changelog:
+  categories:
+    - title: 新特性
+      labels:
+        - enhancement
+        - feature
+    - title: 问题修复
+      labels:
+        - bug
+        - fix
+    - title: 优化改进
+      labels:
+        - refactor
+        - perf
+        - docs
+    - title: 其他改动
+      labels:
+        - '*'

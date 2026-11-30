@@ -1,4 +1,0 @@
-# Only the optional Excel import tool needs these packages.
-openpyxl>=3.1,<4
-xlrd>=2.0,<3
-paramiko>=3.4,<5

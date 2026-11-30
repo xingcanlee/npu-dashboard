@@ -1,0 +1,35 @@
+{
+  "name": "npudash",
+  "version": "2.0.0",
+  "description": "Ascend NPU cluster inspection CLI, adaptive background daemon, Web UI, and Agent Skill",
+  "type": "module",
+  "bin": {
+    "npudash": "./bin/npudash.mjs"
+  },
+  "files": [
+    "bin/npudash.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "ascend",
+    "npu",
+    "npu-smi",
+    "cli",
+    "dashboard",
+    "agent-skill",
+    "ssh"
+  ],
+  "homepage": "https://github.com/xingcanlee/npu-dashboard",
+  "bugs": {
+    "url": "https://github.com/xingcanlee/npu-dashboard/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/xingcanlee/npu-dashboard.git"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

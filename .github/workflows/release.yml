@@ -1,0 +1,121 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: '12.18.0'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build Web UI
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web exec tsc --noEmit
+          pnpm --dir web build
+
+      - name: Run Go tests & vet
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Build cross-platform release archives
+        run: |
+          mkdir -p release-assets
+          RAW_TAG="${GITHUB_REF_NAME:-v2.0.0}"
+          APP_VER="${RAW_TAG#v}"
+          build_target() {
+            goos="$1"
+            goarch="$2"
+            ext=""
+            if [ "$goos" = "windows" ]; then
+              ext=".exe"
+            fi
+            out_dir="release-tmp/${goos}-${goarch}"
+            mkdir -p "$out_dir"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -buildvcs=false \
+              -ldflags="-s -w -X npu-dashboard/internal/model.AppVersion=${APP_VER}" \
+              -o "${out_dir}/npudash${ext}" ./cmd/npudash
+            if [ "$goos" = "windows" ]; then
+              (cd "$out_dir" && zip -q -9 "../../release-assets/npudash_${goos}_${goarch}.zip" "npudash.exe")
+            else
+              tar -C "$out_dir" -czf "release-assets/npudash_${goos}_${goarch}.tar.gz" "npudash"
+            fi
+          }
+
+          build_target windows amd64
+          build_target windows arm64
+          build_target linux amd64
+          build_target linux arm64
+          build_target darwin amd64
+          build_target darwin arm64
+
+          (cd release-assets && sha256sum npudash_* > checksums.txt)
+          ls -lh release-assets
+
+      - name: Extract Release Notes from CHANGELOG.md
+        id: notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          python3 - "$TAG" << 'PY'
+          import os, re, sys, pathlib
+          tag = sys.argv[1]
+          changelog = pathlib.Path("CHANGELOG.md")
+          notes_path = pathlib.Path("release-notes.md")
+          has_notes = False
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)"
+              m = re.search(pattern, text, flags=re.MULTILINE | re.DOTALL)
+              if m:
+                  body = m.group(1).strip()
+                  if body:
+                      notes_path.write_text(body + "\n", encoding="utf-8")
+                      has_notes = True
+          print(f"has_notes={'true' if has_notes else 'false'}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"has_notes={'true' if has_notes else 'false'}\n")
+          PY
+
+      - name: Publish GitHub Release (with CHANGELOG notes)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release-notes.md
+          generate_release_notes: false
+          files: release-assets/*
+
+      - name: Publish GitHub Release (auto-generated notes fallback)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

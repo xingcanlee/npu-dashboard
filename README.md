@@ -1,236 +1,183 @@
-# NPU 巡检面板（只读）
+# NPUDash (`npudash`)
 
-昇腾（Ascend）A2 / A3 / A5 平台多机 NPU 巡检的本地只读面板。单文件 Python，核心功能仅用标准库 + 系统自带 `ssh`；可选安装 `pystray` + `pillow` 启用系统托盘（无窗口后台运行）。
+一款面向开发者的昇腾 NPU 集群监控与找卡工具，打包为单个可执行文件，内置命令行工具、后台巡检服务、Web 控制台以及 Agent Skill。
 
-每台机器会识别出具体芯片 SKU（9382 / 9362 / 9372 / 9392 / 910Bx）并换算单卡 FP16 算力与整机合计，直接显示在磁贴和详情卡片上；顶栏可按 A2 / A3 / A5 平台筛选。
+它通过本机 OpenSSH 只读连接集群机器，自动采集 `npu-smi` 卡状态、容器与进程归属以及主机负载，并在后台持续记录各节点的连续空闲时长。日常可以通过 Web 界面直观查看集群状态，也可以直接用命令行（支持 `--json`）或接入 AI Agent 快速找空卡、排查占卡进程。
 
-支持通过网页或命令行从 Excel / CSV 批量导入设备，并为每台设备保存独立的 SSH 账号和私钥路径。默认使用表格密码配置本机已有公钥，免密验证成功后登记；已有免密登录时可选择仅登记设备。
+---
 
-每次浏览器刷新即触发一轮针对全部服务器的**只读**检查：
+## 核心特性
 
-- `npu-smi info`：每张卡每个 die 的健康 / AICore / HBM 占用
-- `npu-smi info -t board -i 0 -c 0`：芯片型号（`NPU Name`）与芯片级 `Board ID`，用于识别具体 SKU 和单卡算力
-- `docker ps -a`：容器清单
-- `/proc/<pid>/cgroup`：把占用 NPU 的进程映射回容器名称
-- **归属回退（按需，逐级）**：默认 socket 查不到的容器 ID 才继续往下问——先扫 `/tmp/*/docker.sock` 等私有 dockerd（有人用 `--host` 起独立 daemon，容器在默认 socket 里看不见），仍查不到再用 `crictl ps` 找 k8s（containerd）里的容器。正常机器不产生额外命令；回退命中的容器在详情里带「私有 dockerd」/「k8s」标签，且只列出确实占卡的那几个
-- `df -hP`：磁盘占用（本地块设备 + NFS 网络盘；机器卡片显示最紧张的挂载点，悬停看全部挂载点，详情卡片里有按使用率排序的完整表格）
+- **只读巡检与容器归属**：基于本机 OpenSSH 采集 `npu-smi`、HBM 显存、Docker / containerd / Kubernetes 容器及进程归属，按关键词标记「我的占用」。
+- **连续空闲排行**：后台持久化记录节点空闲起止时间（重启不丢、「我的占用」不打断统计），支持 7 天窗口空闲占比与连续空闲排行。
+- **开箱即用的 SSH 免密配置**：支持直接导入 `~/.ssh/config`（保留跳板机与私钥）、一键生成 Ed25519 密钥、通过网页多行文本批量自动部署 `authorized_keys`（本地 `0600` 草稿，配置成功后自动清除临时密码）以及 HostKey 指纹校验；日常直接运行 `npudash open --page batch` 在网页完成配置即可。
+- **自适应后台巡检**：活跃时按 `30s` 巡检，切走/关闭网页或无 CLI 调用超过 `15 分钟` 自动降频至 `1 小时`（支持下拉调整或暂停），再次使用时立即唤醒并刷新。
+- **单二进制 + 版本自更新 + Agent Skill**：Go 编译单文件内嵌 Web 控制台与 `agentskills.io` Skill，原生支持 `--json` 输出；支持在设置页配置更新策略（自动检查并提示 / 空闲时自动更新 / 仅手动检查）并弹窗查看 Release 说明、一键升级重启。
 
-另外提供 **设备互通检查**（右上角按钮）：从每台设备只读地去 `ping` 其它设备，生成「行=发起方 / 列=目标方」的可达性矩阵（✓ 可达、`n%` 丢包、✗ 不可达）。
+---
 
-机器卡片会按「设备管理」里的**我的关键词**自动高亮你自己的容器（绿色描边 + ★ 标记）；页面右侧有**设备目录**，点击任一机器即可快速滚动到它的详情卡片，滚动时目录同步高亮当前查看的机器。
+## 界面预览
 
-> 巡检操作只读：不 `stop` / 不 `rm` / 不 `exec` 进任何容器。互通检查只执行 `ping -c 2 -W 2` 这类查询。新增设备或默认批量导入时，会将本机公钥写入目标账号的 SSH 授权文件；选择“仅登记设备”时跳过公钥配置和验证。
+### 运行态势（浅色 / 深色）
 
-## 看板功能
+<p align="center">
+  <img src="docs/screenshots/overview-light.png" alt="运行态势 - 浅色" width="49%" />
+  <img src="docs/screenshots/overview-dark.png" alt="运行态势 - 深色" width="49%" />
+</p>
 
-- **分组 tab**：设备可分组（默认分组 `默认`），顶部横向切换，每个分组可单独设置刷新间隔（跟随全局 / 30s / 1min / 5min …）
-- **平台筛选**：顶栏按 A2 / A3 / A5 筛选机器；筛选状态下点「刷新」只重查命中的机器，被筛掉的保留上一次结果
-- **磁贴**：显示空闲卡 / 总卡、健康色、我的容器 ★；右上角 `⟳` 只重查这一台，点磁贴跳到该机详情；**右键**弹出菜单，可一键复制 IP、备注、主机名、芯片型号、卡状态、空闲时长、占卡容器、我的容器、运行中容器、整行（制表符分隔）、`ssh` 命令，也可「只重新检查这台」或「从列表中移除」（只删清单，不动机器和公钥）
-- **持续空闲时长**：每张磁贴右下角显示这台机器「已经连续空闲多久」，耗时越长颜色越醒目：10 分钟内灰、1 小时内绿、6 小时内青、24 小时内蓝、更久金色；悬停可看空闲起点，详情卡片里也有同样的标签。判定口径是**没有别人的进程占卡**——自己的容器在跑不算被打断（所以「我的」在用的机器也会继续累加），自己的卡数在悬停提示里会单独标出来。起点存在 `idle_state.json`，**服务重启不影响**（累加的是绝对时间）；巡检这一台连不上时不清零，徽标改成虚线「空闲 x?」并在提示里写上次确认时间；万一状态文件损坏，启动时会用 `history.jsonl` 把更早的空闲起点补回来
-- **空闲排行**：顶部按钮打开，按窗口（6 小时 / 24 小时 / 3 天 / 7 天，默认近 7 天）列出每台机器当前连续空闲、最长连续空闲、累计空闲、空闲率、最近一次被占用时间；默认按**当前连续空闲**降序，点任意表头可换列、再点一次切升序。「我的占用」列用 ★ 标出你自己正在用几张卡；「上次容器」列显示最近一次把卡占住的容器名（机器空下来后仍保留，多个折叠为 +N，悬停看全部），当前仍在占卡的用金色显示。均为最近一次巡检的实时值，自己的占用不影响空闲计时。数据来自面板自己的巡检流水 `history.jsonl`，从面板启动后开始积累
-- **少卡高亮**：少于标准 8 卡（`CARD_STD`）的机器整块标橙，详情里写明「标准 8 卡，这台少 N 张」
-- **设备目录**：右侧按当前 tab 列出机器与状态点，点击定位、滚动同步高亮，底部有「回到顶部」
-- **详情卡片**：逐 die 的芯片状态与占用进程、容器清单（运行中 / 已退出）、按使用率排序的磁盘表
+### 连续空闲排行 &nbsp;/&nbsp; 网页多行批量导入
 
-## 芯片型号与算力
+<p align="center">
+  <img src="docs/screenshots/idle-ranking.png" alt="连续空闲排行" width="49%" />
+  <img src="docs/screenshots/batch-import.png" alt="网页多行批量导入与实时解析预览" width="49%" />
+</p>
 
-型号取自 `npu-smi info -t board -i 0 -c 0` 的 **`NPU Name`**（`-c 0` 是芯片级查询；不加时只查整板，`Product Name` 常为 `NA`）。取不到时依次退到：芯片级 `Board ID` → `/etc/vaws/host-info.json` 的 `soc` → DMI 整机型号 → 单 die HBM 容量。
+<details>
+<summary>自适应后台巡检设置（活跃 30s ↔ 空闲降频 1h / 暂停 / 不降频）</summary>
+<br />
+<p align="center">
+  <img src="docs/screenshots/settings.png" alt="活动与自适应巡检设置" width="820" />
+</p>
+</details>
 
-磁贴显示 `NPU 9382 · 752T`，详情卡片显示 `Ascend910 9382 · 单卡 FP16 752T · 合计 6016T`；鼠标悬停可看到判定依据（如「npu-smi NPU Name 9382」）、`soc` 与整机型号。
+---
 
-Atlas A3 平台（910C 系列，双 die 合封，128GB HBM/卡、带宽 1.6T×2）有四个算力档：
+## 安装
 
-| 对外名称 | SKU | 单卡 FP16 | 芯片级 Board ID |
-| --- | --- | --- | --- |
-| Ascend910 9392 | 9392 | 800T | 0xB0 |
-| Ascend910 9382 | 9382 | 752T | 0xB1 |
-| Ascend910 9372 | 9372 | 626T | 0xB2 |
-| Ascend910 9362 | 9362 | 562T | 0xB3 |
-
-Atlas A2 平台（910B 系列，单 die）按公开规格：910B1 400T / B2 376T / B3 313T / B4 280T。
-
-> 同属 A3 的 93xx 不能一律按 800T 计。若 `host-info.json` 的 `soc` 与实际芯片不一致（例如写成 `ascend910_9391`、`910b1` 或 `560t`），面板以 `npu-smi` 的结果为准。
->
-> npu-smi 表格解析兼容三种版面：A3 双 die（`Chip Phy-ID`）、A2 单 die（只有 `Chip`，卡号取最近的 Row A）、A5 950DT（`NPU ID`/`Name` 独立成列）。
-
-## 环境要求
-
-只需要两样东西：**Python 3** 和 **SSH（OpenSSH 客户端）**。
-
-| 依赖 | 说明 |
-| --- | --- |
-| Windows 10/11 | 已在 Windows 上验证 |
-| Python 3 | 从 python.org 装，勾选 “Add python.exe to PATH” |
-| OpenSSH 客户端 | Windows 可选功能：设置 → 应用 → 可选功能 → 添加功能 → OpenSSH 客户端 |
-
-> 核心功能不需要 pip（全部用 Python 标准库 + 系统自带 `ssh`）。可选：`pip install pystray pillow` 启用系统托盘与无窗口后台模式。
-
-## 一句话安装
-
-把下面这一整行复制给 AI 助手（或直接在 Windows PowerShell 里执行），它会自动完成克隆、检查环境并创建桌面快捷方式：
+发布到 GitHub Releases 后无需本地 Go 环境；按当前环境任选一种方式：
 
 ```powershell
-git clone https://gitcode.com/VROOML/npu-dashboard.git "$env:USERPROFILE\npu-dashboard"; cd "$env:USERPROFILE\npu-dashboard"; powershell -ExecutionPolicy Bypass -File .\install.ps1
+# 1. Node / pnpm（推荐）
+pnpm dlx github:xingcanlee/npu-dashboard install --yes
+
+# 2. npx
+npx --yes github:xingcanlee/npu-dashboard install --yes
+
+# 3. Windows PowerShell
+irm https://raw.githubusercontent.com/xingcanlee/npu-dashboard/main/scripts/install.ps1 | iex
 ```
 
-安装脚本会：
-
-1. 检查 Python 3 与系统 `ssh` 是否可用
-2. 在本文件夹里找到启动器（`启动面板.bat`）
-3. 在桌面创建快捷方式 `NPU-Dashboard.lnk`
-4. 打印面板地址与首次使用提示
-
-装好后**双击桌面的 `NPU-Dashboard`** 即可启动。
-
-## 手动安装
-
-```
-1. 下载 / 克隆本仓库到任意目录
-2. 双击 启动面板.bat
-3. 浏览器打开 http://127.0.0.1:8765/
+```bash
+# 4. Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/xingcanlee/npu-dashboard/main/scripts/install.sh | sh
 ```
 
-## 系统托盘 / 开机自启
-
-装有 `pystray` 和 `pillow`（`pip install pystray pillow`）时，`启动面板.bat` 会在**无窗口后台**启动服务，任务栏右下角出现托盘图标（新图标可能收在隐藏图标 `^` 里，可拖出常驻）：
-
-- **打开面板**：双击托盘图标或点菜单项，用浏览器打开面板
-- **开机自启**：勾选项，点击即在开/关之间切换（在当前用户的「启动」文件夹放/删快捷方式，无需管理员权限）
-- **退出**：停止服务并移除图标
-
-未安装这两个库时自动退回传统控制台窗口模式（关窗口即停服务）。无窗口模式日志位于 `%LOCALAPPDATA%\npu-dashboard\log.txt`。
-
-## 首次使用
-
-1. 打开页面右上角 **设备管理**
-2. 设置 **SSH 用户**（默认 `root`）与 **SSH 私钥**（留空则自动探测 `%USERPROFILE%\.ssh\` 下的 `id_ed25519` / `id_rsa` / `id_ecdsa`）。**注意**：若 `.ssh` 下有多把 `id_*` 私钥（例如其它工具生成的），自动探测可能选错导致全部「认证失败」——此时请在设备管理里**显式填写私钥路径**
-3. 按需 **增加机器**：填写 IP 与备注；新增时会弹出一个本地窗口，**只让你输入一次登录密码**用于把本机公钥写入目标机，程序本身**不保存任何密码**
-4. 填写 **我的关键词**（可多个，用 **逗号**（`,` 或 `，`）、**空格**、**分号**（`;` 或 `；`）或 **顿号**（`、`）分隔）：容器名或 NPU 进程名里**包含任一关键词**即标记为「我的」
-
-设备清单保存 `ip / 备注 / 分组 / 是否启用` 及可选的逐台 SSH 账号、私钥路径，落盘在本地 `devices.json`（已被 `.gitignore` 排除，不会提交/分发），不保存密码。**备注只用于页面显示**，芯片型号和平台系列（A2/A3/A5）一律按机器实际回报判定，不依赖备注文字；备注可以整批留空。
-
-## 从 Excel 批量导入环境
-
-网页入口：**设备管理 → 导入表格**。选择文件，可指定工作表和表头行，先预览设备，再确认导入；页面显示进度和逐台结果，完成后自动更新设备列表。默认安装并验证公钥；已有免密登录时勾选“已有免密，仅登记”。上传文件仅在本机服务的内存中解析，不保存原表格或密码。单个文件上限 10 MiB、最多 1000 台设备。
-
-网页和命令行共用下列依赖及配置规则。升级后重启服务并刷新网页，即可看到导入按钮；依赖需要安装到**启动面板所用的 Python** 中。网页扩展独立放在 `dashboard_import_ui.py`、`dashboard_import.js`、`dashboard_import.css`，主程序只通过两行代码接入。
-
-使用同目录的 `import_devices.py`，支持 `.xlsx`、`.xlsm`、`.xls`、`.csv`、`.tsv`。表头默认在第 1 行，Excel 默认读取第 1 个工作表。必需三列，顺序不限：
-
-| IP | 账号 | 密码 | 备注（可选） | 启用（可选） |
-| --- | --- | --- | --- | --- |
-| 192.0.2.10 | root | 示例密码 | 环境 A | 是 |
-| 192.0.2.11 | ubuntu | 示例密码 | 环境 B | 否 |
-
-账号、密码请在 Excel 中设为**文本**，以保留前导零等原始字符。密码原样使用，首尾空格不会被去掉。支持 `IP地址 / 用户名 / password / 环境名称 / enabled` 等常见中英文表头。
-
-导入列请使用实际值。`.xlsx/.xlsm` 中的公式会被拒绝；旧 `.xls` 格式读取的是缓存结果，无法识别返回文本的公式，导入前请先粘贴为值。
-
-安装导入工具的依赖（面板本身仍然不需要这些库）：
+**源码构建（需 Go 1.27+、Node.js 18+、`pnpm`）：**
 
 ```powershell
-python -m pip install -r requirements-import.txt
+# Windows
+.\build.ps1 check       # tsc + vite build + go test + go vet + bin/npudash.exe
+.\build.ps1 install     # 安装到 %LOCALAPPDATA%\npudash\bin 并同步 Agent Skill
 ```
 
-先校验表格、预览合并结果（不联网、不写配置）：
+```bash
+# Linux / macOS
+pnpm --dir web install --frozen-lockfile && pnpm --dir web build
+CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" -o ./bin/npudash ./cmd/npudash
+./bin/npudash install --yes
+```
+
+**升级与卸载（除 CLI 外，也可在网页「活动与设置 → 版本与更新」设置自动更新并弹窗查看更新说明）：**
 
 ```powershell
-python import_devices.py "环境表.xlsx" --dry-run
+npudash update                      # 同步更新二进制与已装 Skill（自动停启 daemon）
+npudash uninstall                   # 清理二进制、PATH 与 Skill（保留配置）
+npudash uninstall --purge-config    # 连同配置、历史记录与草稿一并清空
 ```
 
-正式导入：
+---
+
+## AI Agent Skill 集成
+
+二进制内嵌 [`skills/npudash`](skills/npudash/SKILL.md)（兼容 `agentskills.io` 规范），执行 `npudash install --yes` 会自动探测并同步到本机已有客户端：
 
 ```powershell
-python import_devices.py "环境表.xlsx"
+npudash skill install --target <agents|antigravity|claude|codex|cursor|project>
+npudash skill status --json
 ```
 
-工具默认使用每行密码登录该账号，将本机已有的 SSH 公钥写入目标账户的 `~/.ssh/authorized_keys`，再调用 OpenSSH 验证免密登录；只有验证成功的设备才写入配置。已有免密访问时，可以跳过公钥配置，直接登记：
+**典型 Agent 调用方式与示例：**
+- *“找 4 张连续空闲最久的 Ascend A3 卡”* → `npudash free --cards 4 --series A3 --json` / `npudash idle --hours 168 --json`
+- *“查下 10.0.1.12 现在是谁的容器占卡”* → `npudash show 10.0.1.12 --json`
+- *“导入 ~/.ssh/config 主机并验证免密登录”* → `npudash device import-ssh --verify --json`
+- *“把这批新机器批量接入并配置免密”* → Agent 自动打开 `npudash open --page batch` 引导网页录入暂存，再用 `npudash draft apply <id> --json` 自动部署公钥并清除临时密码
 
-```powershell
-python import_devices.py "环境表.xlsx" --skip-key-install
-```
+**Agent 运行约定**：始终传 `--json` 并校验 `"ok": true`；默认读 daemon 缓存，仅按需传 `--refresh`；严禁读取 `<configDir>/drafts/*.json` 或在对话中索取明文密码。
 
-其他选项示例（表头在第 3 行，使用指定工作表及私钥）：
+---
 
-```powershell
-python import_devices.py "环境表.xls" --sheet "环境信息" --header-row 3 --ssh-key "$env:USERPROFILE\.ssh\id_ed25519"
-```
+## CLI 命令速查
 
-- `--config PATH`：指定面板配置文件，默认工具同目录的 `devices.json`。请与网站「设备管理」显示的清单文件路径保持一致。
-- `--timeout SECONDS`：SSH 各连接 / 命令步骤的超时时间。
-- 按 IP 合并，不删除表格外的设备；保留已有面板设置。省略备注或启用列时，保留旧设备对应值，新设备默认启用。
-- 重复 IP 的内容完全相同时合并，有冲突时整表拒绝；缺列、非法 IP / 账号、非文本密码等校验错误也会在连接及写盘前报告。
-- 原配置会自动备份为 `devices.json.<时间戳>.bak`，新配置采用原子替换；导入期间避免同时在网页修改设备或设置。
-- 密码只在运行期间用于公钥配置，不写入 `devices.json`、备份、日志或命令行。部分设备认证失败时，保留成功设备，程序以非零退出码返回，失败设备的旧配置保留。
-- 每台设备的 `ssh_user` / `ssh_key` 优先于网页中的全局设置，设备管理中会显示导入账号；未指定私钥时使用设备已有私钥、全局私钥或自动探测到的本机私钥。工具不生成新密钥。
+| 分类 | 命令 | 说明 |
+|---|---|---|
+| **Daemon** | `npudash start [--port 47821]` / `stop` / `status --json` | 幂等启停守护进程、查看调度模式与健康状态 |
+| **Web UI** | `npudash open [--page overview\|idle\|batch\|settings]` | 自动拉起 daemon 并打开本地控制台 |
+| **巡检找卡** | `npudash ls --json` / `free --cards N --series A2\|A3` | 列出节点算力、离线告警与可用空卡 |
+| **空闲/详情** | `npudash idle --hours 168` / `show <dev>` / `refresh` | 连续空闲排行、单机芯片/进程/容器详情、全量刷新 |
+| **设备/免密** | `npudash device add\|rm\|enable\|disable\|import-ssh` | 增删改启停设备或导入 `~/.ssh/config` |
+| **密钥/认证** | `npudash key ls\|create` / `auth verify\|setup\|reset-hostkey` | 本地密钥管理、免密校验与 HostKey 重置 |
+| **暂存草稿** | `npudash draft list` / `show <id>` / `apply <id>` | 查看草稿摘要（不含密码）并批量部署公钥 |
 
-**首次使用本次更新时，请退出并重新启动面板服务**，以加载逐台账号功能。此后导入后刷新网页即可，无须重启。导入工具不会重启当前服务，也不执行 NPU、容器等巡检命令。
+---
 
-## Agent 接入（机器可读）
+## 运行机制与环境变量
 
-面板对本机上的其他 AI agent 自暴露三件套：
+- **自适应巡检调度**：后台根据使用活跃度在活跃与空闲模式间自动切换（可在 Web 设置页下拉配置），切走/关闭网页或无 CLI 调用超阈值后自动降频，回到页面或执行 CLI 命令时立即切回活跃频率并按需刷新：
+  - `refreshSeconds`：活跃巡检间隔（默认 `30s`，可选 `15s` ~ `10m`）
+  - `idleAfterMinutes`：长时间未用判定（默认 `15m`，可选 `5m` / `15m` / `30m` / `1h`）
+  - `idleRefreshSeconds`：空闲巡检策略（默认 `3600s` 即 `1h`，支持 `15m`~`6h`、`-1` 暂停巡检、`-2` 不降频）
+- **端口与配置**：监听优先级 `--port` > `NPUDASH_PORT` > `settings.port` > `47821`；默认配置目录 `%APPDATA%\NPU Console\`（Linux/macOS `~/.config/NPU Console/`），可通过 `NPUDASH_CONFIG` 覆盖。
+- **分发环境变量**：`NPUDASH_REPO`（默认 `xingcanlee/npu-dashboard`）、`NPUDASH_RELEASE_BASE`（内网 Release 镜像 URL）、`NPUDASH_FORCE_DOWNLOAD=1`、`GITHUB_TOKEN`。
 
-1. **发现文件**：`~/.npu-dashboard/endpoint.json`（服务启动时写入，含 pid 与地址）——agent 读它即可感知面板
-2. **自描述指南**：`GET /agents.md`（或 `/agent.json`、`/llms.txt`）——告诉 agent 怎么找机器、怎么登录、机房只读规矩
-3. **状态接口**：`GET /api/agent/status` —— 返回 `free[]`（全空可直接用）/ `partial[]` / `full[]` / `unavailable[]` 名单与逐台明细（含 `occupied_by` 占用进程和开箱即用的 `ssh_cmd`），带 30 秒缓存
-
-给 agent 的一句话：
-
-```text
-读取 http://127.0.0.1:8765/agents.md，按指南从 /api/agent/status 的 free[] 里挑一台空闲 NPU 机器并用 ssh 登录
-```
-
-```powershell
-curl.exe -s http://127.0.0.1:8765/api/agent/status
-```
-
-## 工作原理
-
-```
-浏览器  ──HTTP──▶  127.0.0.1:8765 (本机单文件服务)
-                        │  ssh -i <私钥> -o IdentitiesOnly=yes -n
-                        ▼
-              NPU 服务器（只读命令）
-```
-
-- 服务只监听 `127.0.0.1`，不对外暴露
-- 私钥 / 用户名自动探测，可在页面覆盖，不依赖 `~/.ssh/config` 里的别名
-- 托盘模式：托盘菜单「退出」即停止服务；控制台模式：关闭窗口即停止
+---
 
 ## 目录结构
 
+```text
+.
+├── cmd/
+│   └── npudash/            # CLI 唯一入口
+├── bin/
+│   └── npudash.mjs         # Node 引导器（供 npx / pnpm dlx）
+├── scripts/
+│   ├── install.ps1         # Windows PowerShell 一键安装脚本
+│   └── install.sh          # Linux / macOS 一键安装脚本
+├── .github/
+│   ├── release.yml         # GitHub Release 自动分类兜底规则
+│   └── workflows/
+│       └── release.yml     # 多平台交叉编译与 GitHub Release 发布
+├── CHANGELOG.md            # 版本更新说明（Release 时自动抽取写入 Body）
+├── docs/
+│   ├── architecture.md     # 架构分层与安全边界说明
+│   └── screenshots/        # README 界面预览截图
+├── skills/
+│   └── npudash/            # 内嵌 Agent Skill（SKILL.md + references/commands.md）
+├── web/                    # React 19 + TypeScript + Vite + Tailwind CSS v4 + Base UI
+└── internal/
+    ├── model/              # 领域模型与巡检常量
+    ├── config/             # 配置持久化、校验与原子备份
+    ├── sshkey/             # 本地 SSH 密钥扫描、生成与公钥提取
+    ├── openssh/            # ~/.ssh/config 解析与系统 OpenSSH 封装
+    ├── remote/             # SSH 命令执行、HostKey 指纹校验与 authorized_keys 写入
+    ├── npu/                # npu-smi / docker / crictl / df 纯函数解析
+    ├── probe/              # 单机系统与 NPU 巡检编排
+    ├── idle/               # 连续空闲状态持久化与窗口空闲排行
+    ├── console/            # 核心业务编排层
+    ├── batch/              # 批量录入校验、并发部署 SSH 公钥并清除临时密码
+    ├── draft/              # 0600 本地草稿存储（对外不暴露密码字段）
+    ├── daemon/             # 127.0.0.1 HTTP API、SSE 与自适应巡检调度器
+    ├── cli/                # Cobra 子命令、install/update/uninstall 与 --json 输出
+    ├── updater/            # GitHub Release 查询、SHA-256 校验、自更新与 Skill 同步
+    ├── skillinstall/       # 内嵌 Skill 安装与多客户端同步
+    └── web/                # go:embed 内嵌前端构建产物
 ```
-npu_dashboard.py     主程序（服务 + 内嵌页面）
-import_devices.py    Excel / CSV 批量导入（密码仅用于首次配置公钥）
-dashboard_import_ui.py / dashboard_import.js / dashboard_import.css  网页导入扩展
-requirements-import.txt  导入工具的可选依赖
-tests/               单元测试（npu-smi 解析、设备导入、导入 HTTP 接口）
-启动面板.bat          启动器（双击运行，自动定位同目录脚本）
-install.ps1          一键安装脚本（建桌面快捷方式）
-devices.json         本地设备清单 / 设置（运行时生成，不提交；批量导入时先备份为 devices.json.<时间戳>.bak）
-idle_state.json      每台机器的持续空闲起点（运行时生成，不提交；重启后继续累加）
-idle_state.json.prev 上一次落盘的副本，主文件写坏时自动回退
-history.jsonl        状态变化流水（空闲/占用切换，运行时生成，不提交）
-LICENSE              许可证
-```
 
-## 测试
+---
 
-```powershell
-python -m unittest discover -s tests -v
-```
+## 致谢（Acknowledgements）
 
-覆盖 npu-smi 表格解析（A3 双 die / A2 单 die / A5 四列）、设备清单读写、批量导入的 HTTP 接口与凭据不外泄等回归项。
+本项目的集群巡检模型、`idle-state` / `idle-history` 连续空闲持久化、「我的占用」不打断空闲统计以及 `npu-smi` 与容器归属识别逻辑，参考并演进自 GitCode 开源项目：**[VROOML/npu-dashboard](https://gitcode.com/VROOML/npu-dashboard)**。v2.0.0 在此基础上重构为 Go 单二进制架构，并扩展了自适应空闲降频调度、Web 控制台、批量配置 SSH 免密与 Agent Skill 支持。
 
-> Windows 上 `tests/test_device_import.py::test_default_import_persists_only_successful_devices` 会因临时目录的 8.3 短路径（`L00800~1` vs `l00800873`）断言失败，属已知环境问题，与功能无关。
+## License
 
-## 说明
-
-- 本工具面向内网 NPU 巡检场景，默认设备清单里的 IP 为示例，请替换成你自己的机器
-- 巡检仅供只读观测；设备接入支持配置 SSH 公钥，不提供停止、删除容器等业务运维操作
-- 芯片型号与算力来自 `npu-smi`；老驱动不支持 `-c 0` 时会自动降级到 `soc` / 整机型号 / HBM 推断，磁贴悬停里能看到这一台用的是哪条依据
-- 面板只监听本机 `127.0.0.1`，请勿把端口映射到公网
-
-## 许可证
-
-MIT License，见 [LICENSE](LICENSE)。可自由使用、复制、修改、分发。
+[MIT](LICENSE)

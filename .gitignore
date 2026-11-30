@@ -1,26 +1,32 @@
-# 本地运行时产物 / 个人数据（不要提交、不要分发）
-devices.json
-devices.json.bak*
-devices.json.*.bak
-npu_dashboard_devices.json
+# 构建产物（保留 bin/npudash.mjs 启动器）
+/dist/
+/bin/*
+!/bin/npudash.mjs
+/.build-archive/
+/*.exe
+/npu-dashboard
+/NPU-Console
+/npudash
+/internal/web/dist/
+/web/node_modules/
+/node_modules/
+*.test
+coverage.out
+
+# 本机运行时配置、日志、草稿与状态文件
+npu-console.json*
 *.local.json
+daemon.json
+daemon.log
+idle_state.json*
+idle-state.json*
+history.jsonl*
+idle-history.jsonl*
+drafts/
 
-# 面板运行期统计（持续空闲起点 / 状态变化流水，按机器记录，勿提交）
-idle_state.json
-idle_state.json.tmp
-history.jsonl
-
-# 本机勘察输出（含机器信息）
-recon_*.txt
-
-# Python 缓存
-__pycache__/
-*.pyc
-*.pyo
-.venv-import/
-
-# 编辑器 / 系统
+# 编辑器与系统文件
 .vscode/
 .idea/
+.DS_Store
 Thumbs.db
 desktop.ini
