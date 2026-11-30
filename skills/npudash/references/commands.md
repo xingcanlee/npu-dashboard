@@ -51,7 +51,7 @@ On failure (non-zero exit code):
 ### Web Drafts (Zero-Exposure Batch Setup)
 - `npudash draft list [--json]`
 - `npudash draft show <draft-id> [--json]` (sanitized: `hasPassword` boolean only)
-- `npudash draft apply <draft-id> [--dry-run] [--no-auth] [--delete-after] [--concurrency 4] [--json]`
+- `npudash draft apply <draft-id> [--dry-run] [--no-auth] [--delete-after] [--concurrency 12] [--json]`
 - `npudash draft rm <draft-id> [--json]`
 
 ### SSH Keys & Authentication
@@ -63,7 +63,7 @@ On failure (non-zero exit code):
 
 ### Settings, Activity & Skills
 - `npudash settings get [--json]`
-- `npudash settings set [--port 47821] [--refresh-seconds 30] [--my-keywords "alice,bob"] [--theme auto|light|dark] [--default-key <path>] [--json]`
+- `npudash settings set [--port 47821] [--refresh-seconds 30] [--concurrency 16] [--my-keywords "alice,bob"] [--theme auto|light|dark] [--default-key <path>] [--json]`
 - `npudash activity [--limit 50] [--json]`
 - `npudash skill install [--target agents|claude|codex|cursor|antigravity|project] [--dir <path>] [--force] [--json]`
 - `npudash skill status [--target ...] [--dir <path>] [--all] [--json]`

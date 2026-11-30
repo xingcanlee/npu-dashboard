@@ -2,8 +2,11 @@ package remote
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -19,22 +22,14 @@ type KeyVerifyResult struct {
 	Latency     time.Duration
 }
 
-// LoadSigner reads the private key at path and parses it into a signer.
+// LoadSigner reads and caches the private key at path as an ssh.Signer.
 func LoadSigner(path string) (ssh.Signer, error) {
-	info, err := sshkey.KeyByPath(path)
+	signer, err := sshkey.LoadSigner(path)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, NewError("key", "SSH 私钥不存在", err)
+		}
 		return nil, NewError("key", err.Error(), err)
-	}
-	if !info.Exists {
-		return nil, NewError("key", "SSH 私钥不存在", os.ErrNotExist)
-	}
-	data, err := os.ReadFile(info.Path)
-	if err != nil {
-		return nil, NewError("key", "无法读取 SSH 私钥", err)
-	}
-	signer, err := ssh.ParsePrivateKey(data)
-	if err != nil {
-		return nil, NewError("key", "SSH 私钥格式不受支持或已加密", err)
 	}
 	return signer, nil
 }
@@ -65,7 +60,7 @@ func VerifyKeyConnection(ctx context.Context, device model.Device, keyPath, expe
 		return KeyVerifyResult{}, err
 	}
 	start := time.Now()
-	client, fingerprint, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, expectedFingerprint, 12*time.Second)
+	client, fingerprint, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, expectedFingerprint, 8*time.Second)
 	if err != nil {
 		return KeyVerifyResult{}, err
 	}
@@ -81,6 +76,126 @@ func VerifyKeyConnection(ctx context.Context, device model.Device, keyPath, expe
 		return KeyVerifyResult{}, NewError("remote", "已连接，但未收到登录验证结果", nil)
 	}
 	return KeyVerifyResult{Fingerprint: fingerprint, Latency: time.Since(start)}, nil
+}
+
+type trackingSigner struct {
+	path   string
+	signer ssh.Signer
+	onSign func(path string)
+}
+
+func (t *trackingSigner) PublicKey() ssh.PublicKey {
+	return t.signer.PublicKey()
+}
+
+func (t *trackingSigner) Sign(rand io.Reader, data []byte) (*ssh.Signature, error) {
+	if t.onSign != nil {
+		t.onSign(t.path)
+	}
+	return t.signer.Sign(rand, data)
+}
+
+func (t *trackingSigner) SignWithAlgorithm(rand io.Reader, data []byte, algorithm string) (*ssh.Signature, error) {
+	if t.onSign != nil {
+		t.onSign(t.path)
+	}
+	if as, ok := t.signer.(ssh.AlgorithmSigner); ok {
+		return as.SignWithAlgorithm(rand, data, algorithm)
+	}
+	return t.signer.Sign(rand, data)
+}
+
+// VerifyKeysConnection tries multiple candidate private keys in batches of up
+// to 4 per SSH handshake, returning the verification result and the key path
+// that succeeded.
+func VerifyKeysConnection(ctx context.Context, device model.Device, keyPaths []string, expectedFingerprint string) (KeyVerifyResult, string, error) {
+	if len(keyPaths) == 0 {
+		return KeyVerifyResult{}, "", NewError("key", "未发现可用 SSH 私钥，请选择密钥或创建新密钥", nil)
+	}
+	if len(keyPaths) == 1 {
+		res, err := VerifyKeyConnection(ctx, device, keyPaths[0], expectedFingerprint)
+		return res, keyPaths[0], err
+	}
+
+	type loadedKey struct {
+		path   string
+		signer ssh.Signer
+	}
+	loaded := make([]loadedKey, 0, len(keyPaths))
+	var lastKeyErr error
+	for _, p := range keyPaths {
+		s, err := LoadSigner(p)
+		if err != nil {
+			lastKeyErr = err
+			continue
+		}
+		loaded = append(loaded, loadedKey{path: p, signer: s})
+	}
+	if len(loaded) == 0 {
+		if lastKeyErr != nil {
+			return KeyVerifyResult{}, "", lastKeyErr
+		}
+		return KeyVerifyResult{}, "", NewError("key", "未发现可用 SSH 私钥，请选择密钥或创建新密钥", nil)
+	}
+
+	const maxKeysPerDial = 4
+	var lastErr error
+	for startIdx := 0; startIdx < len(loaded); startIdx += maxKeysPerDial {
+		endIdx := startIdx + maxKeysPerDial
+		if endIdx > len(loaded) {
+			endIdx = len(loaded)
+		}
+		batch := loaded[startIdx:endIdx]
+
+		var mu sync.Mutex
+		matchedPath := ""
+		signers := make([]ssh.Signer, 0, len(batch))
+		for _, item := range batch {
+			signers = append(signers, &trackingSigner{
+				path:   item.path,
+				signer: item.signer,
+				onSign: func(p string) {
+					mu.Lock()
+					matchedPath = p
+					mu.Unlock()
+				},
+			})
+		}
+
+		attemptStart := time.Now()
+		client, fingerprint, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signers...)}, expectedFingerprint, 8*time.Second)
+		if err != nil {
+			lastErr = err
+			kind := ErrorKind(err)
+			if kind != "auth" && kind != "key" {
+				return KeyVerifyResult{}, "", err
+			}
+			continue
+		}
+		stdout, stderr, runErr := RunRemote(ctx, client, "printf 'NPU_CONSOLE_AUTH_OK\\n'", 8*time.Second)
+		_ = client.Close()
+		if runErr != nil {
+			if strings.TrimSpace(stderr) != "" {
+				return KeyVerifyResult{}, "", NewError("remote", "已登录但测试命令执行失败", runErr)
+			}
+			return KeyVerifyResult{}, "", runErr
+		}
+		if strings.TrimSpace(stdout) != "NPU_CONSOLE_AUTH_OK" {
+			return KeyVerifyResult{}, "", NewError("remote", "已连接，但未收到登录验证结果", nil)
+		}
+		mu.Lock()
+		picked := matchedPath
+		mu.Unlock()
+		if picked == "" {
+			picked = batch[0].path
+		}
+		return KeyVerifyResult{Fingerprint: fingerprint, Latency: time.Since(attemptStart)}, picked, nil
+	}
+
+	if lastErr != nil {
+		return KeyVerifyResult{}, "", lastErr
+	}
+	return KeyVerifyResult{}, "", NewError("auth", "认证失败：请先配置免密密钥，或检查用户名与密码", nil)
 }
 
 // InstallKeyWithPassword logs in once with a password, appends the public

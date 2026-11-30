@@ -157,3 +157,54 @@ func TestInspectKeyIgnoresMismatchedPublicSidecar(t *testing.T) {
 		t.Fatalf("mismatched sidecar changed key identity: got=%+v want fingerprint=%q", got, key.Fingerprint)
 	}
 }
+
+func TestInspectKeyCacheAndInvalidation(t *testing.T) {
+	withTempHome(t)
+	key, err := CreateKey("cached-key", "first-comment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s1, err := LoadSigner(key.Path)
+	if err != nil || s1 == nil {
+		t.Fatalf("LoadSigner failed: %v", err)
+	}
+	s2, err := LoadSigner(key.Path)
+	if err != nil || s2 != s1 {
+		t.Fatalf("expected cached signer instance reuse, got s1=%v s2=%v err=%v", s1, s2, err)
+	}
+
+	// Modify sidecar comment and ensure cache invalidates when size/modTime changes.
+	pubBytes, err := os.ReadFile(key.Path + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	updatedPub := strings.Replace(string(pubBytes), "first-comment", "updated-comment-longer", 1)
+	if err := os.WriteFile(key.Path+".pub", []byte(updatedPub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got := InspectKey(key.Path)
+	if got.Comment != "updated-comment-longer" {
+		t.Fatalf("expected cache invalidation on sidecar edit, got comment %q", got.Comment)
+	}
+
+	// Replace private key with another key of a different size/mtime and verify signer updates.
+	other, err := CreateKey("cached-other", "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPriv, err := os.ReadFile(other.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherPrivPadded := append(otherPriv, '\n', '\n')
+	if err := os.WriteFile(key.Path, otherPrivPadded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s3, err := LoadSigner(key.Path)
+	if err != nil {
+		t.Fatalf("LoadSigner after overwrite failed: %v", err)
+	}
+	if string(s3.PublicKey().Marshal()) == string(s1.PublicKey().Marshal()) {
+		t.Fatal("expected new signer after private key overwrite")
+	}
+}

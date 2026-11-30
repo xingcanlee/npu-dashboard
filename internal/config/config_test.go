@@ -412,3 +412,82 @@ func TestChangingDeviceTargetClearsCachedStatus(t *testing.T) {
 		t.Fatalf("persisted status fields were not cleared: %+v", updated)
 	}
 }
+
+func TestConcurrencyNormalizationAndBatchPersistence(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "npu-console.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Settings().MaxConcurrency; got != model.DefaultMaxConcurrency {
+		t.Fatalf("default MaxConcurrency = %d, want %d", got, model.DefaultMaxConcurrency)
+	}
+	saved, err := store.SaveSettings(model.Settings{RefreshSeconds: 30, MaxConcurrency: 999, Theme: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.MaxConcurrency != model.MaxAllowedConcurrency {
+		t.Fatalf("clamped max concurrency = %d, want %d", saved.MaxConcurrency, model.MaxAllowedConcurrency)
+	}
+	saved, err = store.SaveSettings(model.Settings{RefreshSeconds: 30, MaxConcurrency: 0, Theme: "auto"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.MaxConcurrency != model.DefaultMaxConcurrency {
+		t.Fatalf("zero max concurrency = %d, want %d", saved.MaxConcurrency, model.DefaultMaxConcurrency)
+	}
+
+	// Verify BeginBatch defers disk writes until EndBatch.
+	store.BeginBatch()
+	d1, err := store.UpsertDevice(model.DeviceInput{Name: "b1", Host: "10.0.1.1", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d2, err := store.UpsertDevice(model.DeviceInput{Name: "b2", Host: "10.0.1.2", Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloadedMid, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloadedMid.Devices()) != 0 {
+		t.Fatalf("expected 0 persisted devices during active batch, got %d", len(reloadedMid.Devices()))
+	}
+	if err := store.EndBatch(); err != nil {
+		t.Fatal(err)
+	}
+	reloadedAfter, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloadedAfter.Devices()) != 2 {
+		t.Fatalf("expected 2 persisted devices after EndBatch, got %d", len(reloadedAfter.Devices()))
+	}
+
+	// Verify BeginStatusBatch defers SetStatus persistence until EndStatusBatch.
+	store.BeginStatusBatch()
+	store.SetStatus(model.DeviceStatus{ID: d1.ID, Name: d1.Name, Online: true, State: "online", CheckedAt: "t1"})
+	store.SetStatus(model.DeviceStatus{ID: d2.ID, Name: d2.Name, Online: false, State: "offline", Error: "down", CheckedAt: "t2"})
+	reloadedMid2, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1, _ := reloadedMid2.Device(d1.ID); got1.LastState != "" {
+		t.Fatalf("expected deferred status during BeginStatusBatch, got %q", got1.LastState)
+	}
+	if err := store.EndStatusBatch(); err != nil {
+		t.Fatal(err)
+	}
+	reloadedEnd, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1, _ := reloadedEnd.Device(d1.ID); got1.LastState != "online" {
+		t.Fatalf("d1 LastState = %q, want online", got1.LastState)
+	}
+	if got2, _ := reloadedEnd.Device(d2.ID); got2.LastState != "offline" || got2.LastError != "down" {
+		t.Fatalf("d2 state = %+v", got2)
+	}
+}

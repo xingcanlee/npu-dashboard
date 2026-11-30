@@ -42,13 +42,13 @@ func (a *App) cmdSettings() *cobra.Command {
 				}
 			}
 			return a.emitSuccess(st, func(w io.Writer) {
-				fmt.Fprintf(w, "端口=%d | 刷新间隔=%ds | 主题=%s | 我的关键词=%q | 默认密钥=%q\n",
-					effectivePortDisplay(st.Port), st.RefreshSeconds, st.Theme, st.MyKeywords, st.DefaultKeyPath)
+				fmt.Fprintf(w, "端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 我的关键词=%q | 默认密钥=%q\n",
+					effectivePortDisplay(st.Port), st.RefreshSeconds, effectiveConcurrencyDisplay(st.MaxConcurrency), st.Theme, st.MyKeywords, st.DefaultKeyPath)
 			})
 		},
 	}
 
-	var refreshSec, port int
+	var refreshSec, port, maxConcurrency int
 	var myKeywords, theme, defaultKey string
 	setCmd := &cobra.Command{
 		Use:   "set",
@@ -76,6 +76,9 @@ func (a *App) cmdSettings() *cobra.Command {
 			}
 			if cCmd.Flags().Changed("refresh-seconds") {
 				cur.RefreshSeconds = refreshSec
+			}
+			if cCmd.Flags().Changed("concurrency") {
+				cur.MaxConcurrency = maxConcurrency
 			}
 			if cCmd.Flags().Changed("port") {
 				cur.Port = port
@@ -110,13 +113,14 @@ func (a *App) cmdSettings() *cobra.Command {
 				}
 			}
 			return a.emitSuccess(saved, func(w io.Writer) {
-				fmt.Fprintf(w, "已保存设置: 端口=%d | 刷新间隔=%ds | 主题=%s | 我的关键词=%q\n",
-					effectivePortDisplay(saved.Port), saved.RefreshSeconds, saved.Theme, saved.MyKeywords)
+				fmt.Fprintf(w, "已保存设置: 端口=%d | 刷新间隔=%ds | 并发数=%d | 主题=%s | 我的关键词=%q\n",
+					effectivePortDisplay(saved.Port), saved.RefreshSeconds, effectiveConcurrencyDisplay(saved.MaxConcurrency), saved.Theme, saved.MyKeywords)
 			})
 		},
 	}
 	setCmd.Flags().IntVar(&port, "port", 0, "后台默认监听端口 (1024-65535，设为 0 则使用 47821；修改后重启后台生效)")
 	setCmd.Flags().IntVar(&refreshSec, "refresh-seconds", 30, "后台自动巡检间隔（10-3600 秒）")
+	setCmd.Flags().IntVar(&maxConcurrency, "concurrency", model.DefaultMaxConcurrency, "最大并发巡检数 (1-64)")
 	setCmd.Flags().StringVar(&myKeywords, "my-keywords", "", "识别“我的任务”关键词（逗号分隔）")
 	setCmd.Flags().StringVar(&theme, "theme", "auto", "外观主题 (auto|light|dark)")
 	setCmd.Flags().StringVar(&defaultKey, "default-key", "", "默认 SSH 私钥路径")
@@ -304,4 +308,11 @@ func effectivePortDisplay(p int) int {
 		return p
 	}
 	return 47821
+}
+
+func effectiveConcurrencyDisplay(n int) int {
+	if n <= 0 {
+		return model.DefaultMaxConcurrency
+	}
+	return n
 }

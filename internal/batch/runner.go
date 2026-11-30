@@ -56,11 +56,17 @@ func ExecuteRows(ctx context.Context, c *console.Console, rows []Row, opts Execu
 
 	concurrency := opts.Concurrency
 	if concurrency <= 0 {
-		concurrency = 4
+		concurrency = model.DefaultBatchConcurrency
+	}
+	if concurrency > model.MaxAllowedConcurrency {
+		concurrency = model.MaxAllowedConcurrency
 	}
 	if concurrency > len(rows) {
 		concurrency = len(rows)
 	}
+
+	c.BeginBatch()
+	defer func() { _ = c.EndBatch() }()
 
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -173,8 +179,22 @@ func executeOne(ctx context.Context, c *console.Console, row Row, sharedKey stri
 		return out
 	}
 
-	// 1. Always try passwordless verification first.
-	verifyRes, verifyErr := c.VerifyDevice(view.Device.ID)
+	// 1. Always try passwordless verification first. When a password is provided
+	// for fallback installation, test only the target key (1 handshake) instead of
+	// probing every key in ~/.ssh.
+	var (
+		verifyRes model.ConnectionResult
+		verifyErr error
+	)
+	if row.Password != "" {
+		targetKey := row.KeyPath
+		if targetKey == "" {
+			targetKey = sharedKey
+		}
+		verifyRes, verifyErr = c.VerifyDeviceWithKey(view.Device.ID, targetKey)
+	} else {
+		verifyRes, verifyErr = c.VerifyDevice(view.Device.ID)
+	}
 	if verifyErr == nil {
 		out.AuthStatus = "verified"
 		out.Fingerprint = verifyRes.Fingerprint

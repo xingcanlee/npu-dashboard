@@ -7,12 +7,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
+var lastIDNano atomic.Int64
+
 // NewID returns a fresh identifier with the given prefix.
 func NewID(prefix string) string {
-	return prefix + "-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	for {
+		prev := lastIDNano.Load()
+		next := time.Now().UnixNano()
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastIDNano.CompareAndSwap(prev, next) {
+			return prefix + "-" + strconv.FormatInt(next, 36)
+		}
+	}
 }
 
 // Now returns the current time as RFC 3339, the format stored in the

@@ -7,7 +7,7 @@ package model
 // and Web UI. AppVersion can be overridden at link time via -ldflags -X.
 const AppName = "NPUDash"
 
-var AppVersion = "2.0.1"
+var AppVersion = "2.1.0"
 
 const (
 	DefaultRefreshSeconds     = 30
@@ -22,6 +22,12 @@ const (
 	UpdatePolicyNotify = "notify"
 	UpdatePolicyAuto   = "auto"
 	UpdatePolicyManual = "manual"
+
+	DefaultMaxConcurrency     = 16
+	MinMaxConcurrency         = 1
+	MaxAllowedConcurrency     = 64
+	DefaultBatchConcurrency   = 12
+	DefaultOpenSSHConcurrency = 8
 )
 
 // Device is the persistent description of one NPU server. Passwords are
@@ -66,6 +72,7 @@ type Settings struct {
 	RefreshSeconds     int    `json:"refreshSeconds"`
 	IdleAfterMinutes   int    `json:"idleAfterMinutes,omitempty"`
 	IdleRefreshSeconds int    `json:"idleRefreshSeconds,omitempty"`
+	MaxConcurrency     int    `json:"maxConcurrency,omitempty"`
 	Port               int    `json:"port,omitempty"`
 	MyKeywords         string `json:"myKeywords"`
 	Theme              string `json:"theme"`

@@ -256,3 +256,37 @@ func TestIdleFallbackFromPrevClearsEndedStreakUsingHistory(t *testing.T) {
 		t.Fatalf("expected CurrentIdleSec == nil after busy transition, got %+v", rep.Machines)
 	}
 }
+
+func TestTrackerBatchPersistence(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now().Add(-1 * time.Hour).Truncate(time.Second)
+
+	tr, err := NewTracker(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tr.BeginBatch()
+	tr.ObserveAt(idleStatus("dev-1", "10.0.0.1"), base)
+	tr.ObserveAt(idleStatus("dev-2", "10.0.0.2"), base)
+
+	// idle-state.json should not be written until EndBatch.
+	if _, statErr := os.Stat(filepath.Join(dir, stateFileName)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected idle-state.json write to be deferred during batch, statErr=%v", statErr)
+	}
+
+	if err := tr.EndBatch(); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded, err := NewTracker(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.states) != 2 {
+		t.Fatalf("expected 2 persisted idle states after EndBatch, got %d", len(reloaded.states))
+	}
+	if reloaded.states["dev-1"].Since != base.Unix() || reloaded.states["dev-2"].Since != base.Unix() {
+		t.Fatalf("unexpected persisted states: %+v", reloaded.states)
+	}
+}

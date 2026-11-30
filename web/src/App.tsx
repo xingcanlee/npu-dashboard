@@ -19,7 +19,7 @@ import { IdleRankingPage } from './components/IdleRankingPage';
 import { OverviewPage } from './components/OverviewPage';
 import { UpdateModal } from './components/UpdateModal';
 import { ModalDialog } from './components/ui';
-import type { BootstrapPayload, DeviceInput, DeviceView, HealthStatus, UpdateStatus } from './types';
+import type { BootstrapPayload, DeviceInput, DeviceStatus, DeviceView, HealthStatus, UpdateStatus } from './types';
 import { cn, formatPollingSummary, formatRelativeTime } from './utils';
 
 type Page = 'overview' | 'idle' | 'batch' | 'settings';
@@ -46,6 +46,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [reconnectingAfterUpdate, setReconnectingAfterUpdate] = useState(false);
+  const [refreshProgress, setRefreshProgress] = useState<{ completed: number; total: number } | null>(null);
 
   const [addOpen, setAddOpen] = useState(false);
   const [newDev, setNewDev] = useState<DeviceInput>({
@@ -72,6 +73,14 @@ export function App() {
       boot.bootstrap.activity = boot.bootstrap.activity ?? [];
       boot.drafts = boot.drafts ?? [];
       setData(boot);
+      if (boot.health.refreshing && boot.health.refreshTotal && boot.health.refreshTotal > 0) {
+        setRefreshProgress({
+          completed: boot.health.refreshDone ?? 0,
+          total: boot.health.refreshTotal,
+        });
+      } else if (!boot.health.refreshing) {
+        setRefreshProgress(null);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -97,8 +106,79 @@ export function App() {
       void reload(true);
       setIdleRefreshTick((v) => v + 1);
     };
-    es.addEventListener('refresh_start', refreshHandler);
-    es.addEventListener('refresh_done', idleAndReloadHandler);
+    es.addEventListener('refresh_start', () => {
+      setRefreshProgress(null);
+      setData((prev) =>
+        prev
+          ? {
+              ...prev,
+              health: {
+                ...prev.health,
+                refreshing: true,
+                refreshDone: 0,
+                refreshTotal: 0,
+              },
+            }
+          : prev,
+      );
+    });
+    es.addEventListener('devices_progress', (ev) => {
+      try {
+        const payload = JSON.parse((ev as MessageEvent<string>).data) as {
+          completed?: number;
+          total?: number;
+          statuses?: DeviceStatus[];
+        };
+        const completed = payload.completed ?? 0;
+        const total = payload.total ?? 0;
+        if (total > 0) {
+          setRefreshProgress({ completed, total });
+        }
+        const byID = new Map<string, DeviceStatus>();
+        for (const st of payload.statuses ?? []) {
+          if (st?.id) byID.set(st.id, st);
+        }
+        setData((prev) => {
+          if (!prev) return prev;
+          const devices =
+            byID.size === 0
+              ? prev.bootstrap.devices
+              : prev.bootstrap.devices.map((dv) => {
+                  const st = byID.get(dv.device.id);
+                  if (!st) return dv;
+                  return {
+                    ...dv,
+                    status: st,
+                    device: {
+                      ...dv.device,
+                      last_state: st.state,
+                      last_seen_at: st.online ? st.checkedAt : dv.device.last_seen_at,
+                      last_error: st.online ? '' : (st.error ?? ''),
+                    },
+                  };
+                });
+          return {
+            ...prev,
+            bootstrap: {
+              ...prev.bootstrap,
+              devices,
+            },
+            health: {
+              ...prev.health,
+              refreshing: true,
+              refreshDone: completed,
+              refreshTotal: total,
+            },
+          };
+        });
+      } catch {
+        // Ignore malformed progress SSE payload.
+      }
+    });
+    es.addEventListener('refresh_done', () => {
+      setRefreshProgress(null);
+      idleAndReloadHandler();
+    });
     es.addEventListener('device_updated', idleAndReloadHandler);
     es.addEventListener('draft_updated', refreshHandler);
     es.addEventListener('settings_updated', idleAndReloadHandler);
@@ -512,7 +592,13 @@ export function App() {
                     )}
                   />
                 </span>
-                {refreshing ? '巡检中' : sseConnected ? '实时同步' : '已断开'}
+                {refreshing
+                  ? refreshProgress && refreshProgress.total > 0
+                    ? `巡检中 ${refreshProgress.completed}/${refreshProgress.total}`
+                    : '巡检中'
+                  : sseConnected
+                    ? '实时同步'
+                    : '已断开'}
               </span>
 
               <button
@@ -524,7 +610,13 @@ export function App() {
                 className="inline-flex h-9 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-sm font-medium whitespace-nowrap text-[var(--text-primary)] transition hover:bg-[var(--bg-subtle)] active:scale-[0.97] disabled:cursor-default disabled:bg-[var(--bg-subtle)] disabled:text-[var(--text-muted)] disabled:active:scale-100"
               >
                 <RefreshCw className={cn('h-3.5 w-3.5', refreshing && 'animate-spin')} />
-                <span className="hidden sm:inline">{refreshing ? '巡检中…' : '全量巡检'}</span>
+                <span className="hidden sm:inline">
+                  {refreshing
+                    ? refreshProgress && refreshProgress.total > 0
+                      ? `巡检中 ${refreshProgress.completed}/${refreshProgress.total}`
+                      : '巡检中…'
+                    : '全量巡检'}
+                </span>
               </button>
 
               <button

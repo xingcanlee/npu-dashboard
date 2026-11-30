@@ -6,17 +6,121 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
 	"npu-dashboard/internal/model"
 )
 
+type cachedKeyEntry struct {
+	privSize    int64
+	privModTime time.Time
+	pubExists   bool
+	pubSize     int64
+	pubModTime  time.Time
+	info        model.SSHKey
+	signer      ssh.Signer
+}
+
+var (
+	inspectCacheMu sync.RWMutex
+	inspectCache   = map[string]cachedKeyEntry{}
+)
+
+func cacheKeyForPath(path string) string {
+	clean := filepath.Clean(path)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(clean)
+	}
+	return clean
+}
+
+func statPubFile(path string) (exists bool, size int64, modTime time.Time) {
+	st, err := os.Stat(path + ".pub")
+	if err != nil || !st.Mode().IsRegular() {
+		return false, 0, time.Time{}
+	}
+	return true, st.Size(), st.ModTime()
+}
+
 // InspectKey reads a private key file and describes it. A key that cannot
 // be used is described with its error rather than rejected, so the
-// interface can show why.
+// interface can show why. Results and parsed signers are cached by file stat
+// metadata to avoid redundant disk reads and cryptographic parsing.
 func InspectKey(path string) model.SSHKey {
+	entry, _ := inspectOrLoad(path)
+	return entry.info
+}
+
+// LoadSigner validates path and returns a cached unencrypted ssh.Signer.
+func LoadSigner(path string) (ssh.Signer, error) {
+	resolved, err := model.ValidateKeyPath(path)
+	if err != nil {
+		return nil, err
+	}
+	if resolved == "" {
+		return nil, errors.New("请选择 SSH 私钥")
+	}
+	entry, statErr := inspectOrLoad(resolved)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, os.ErrNotExist
+		}
+		return nil, errors.New(entry.info.Error)
+	}
+	if entry.info.Encrypted {
+		return nil, errors.New(entry.info.Error)
+	}
+	if entry.info.Error != "" {
+		return nil, errors.New(entry.info.Error)
+	}
+	if entry.signer == nil {
+		return nil, errors.New("无法解析 SSH 私钥")
+	}
+	return entry.signer, nil
+}
+
+func inspectOrLoad(path string) (cachedKeyEntry, error) {
+	cKey := cacheKeyForPath(path)
+	privStat, statErr := os.Stat(path)
+	if statErr != nil || !privStat.Mode().IsRegular() {
+		inspectCacheMu.Lock()
+		delete(inspectCache, cKey)
+		inspectCacheMu.Unlock()
+		info := model.SSHKey{
+			ID:     keyID(path),
+			Name:   filepath.Base(path),
+			Path:   path,
+			Exists: statErr == nil,
+			Type:   "unknown",
+			Error:  "无法读取私钥",
+		}
+		if statErr != nil {
+			return cachedKeyEntry{info: info}, statErr
+		}
+		return cachedKeyEntry{info: info}, errors.New("不是普通文件")
+	}
+	pubExists, pubSize, pubModTime := statPubFile(path)
+
+	inspectCacheMu.RLock()
+	cached, ok := inspectCache[cKey]
+	inspectCacheMu.RUnlock()
+	if ok &&
+		cached.privSize == privStat.Size() &&
+		cached.privModTime.Equal(privStat.ModTime()) &&
+		cached.pubExists == pubExists &&
+		cached.pubSize == pubSize &&
+		cached.pubModTime.Equal(pubModTime) {
+		return cached, nil
+	}
+
 	info := model.SSHKey{
 		ID:     keyID(path),
 		Name:   filepath.Base(path),
@@ -24,10 +128,11 @@ func InspectKey(path string) model.SSHKey {
 		Exists: true,
 		Type:   "unknown",
 	}
+	var parsedSigner ssh.Signer
 	data, err := os.ReadFile(path)
 	if err != nil {
 		info.Error = "无法读取私钥"
-		return info
+		return cachedKeyEntry{info: info}, err
 	}
 	privateKey, err := ssh.ParsePrivateKey(data)
 	if err != nil {
@@ -39,24 +144,38 @@ func InspectKey(path string) model.SSHKey {
 				info.PublicKey = pub
 				info.Fingerprint, info.Comment, info.Type = describePublicKey(pub)
 			}
-			return info
+		} else {
+			info.Error = "不是受支持的 OpenSSH 私钥"
 		}
-		info.Error = "不是受支持的 OpenSSH 私钥"
-		return info
-	}
-	info.Type = privateKey.PublicKey().Type()
-	info.Fingerprint = ssh.FingerprintSHA256(privateKey.PublicKey())
-	if pub, pubErr := readPublicKeyFile(path + ".pub"); pubErr == nil {
-		pubFingerprint, pubComment, _ := describePublicKey(pub)
-		if pubFingerprint == info.Fingerprint {
-			info.PublicKey = pub
-			info.Comment = pubComment
+	} else {
+		parsedSigner = privateKey
+		info.Type = privateKey.PublicKey().Type()
+		info.Fingerprint = ssh.FingerprintSHA256(privateKey.PublicKey())
+		if pub, pubErr := readPublicKeyFile(path + ".pub"); pubErr == nil {
+			pubFingerprint, pubComment, _ := describePublicKey(pub)
+			if pubFingerprint == info.Fingerprint {
+				info.PublicKey = pub
+				info.Comment = pubComment
+			}
+		}
+		if info.PublicKey == "" {
+			info.PublicKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(privateKey.PublicKey())))
 		}
 	}
-	if info.PublicKey == "" {
-		info.PublicKey = strings.TrimSpace(string(ssh.MarshalAuthorizedKey(privateKey.PublicKey())))
+
+	entry := cachedKeyEntry{
+		privSize:    privStat.Size(),
+		privModTime: privStat.ModTime(),
+		pubExists:   pubExists,
+		pubSize:     pubSize,
+		pubModTime:  pubModTime,
+		info:        info,
+		signer:      parsedSigner,
 	}
-	return info
+	inspectCacheMu.Lock()
+	inspectCache[cKey] = entry
+	inspectCacheMu.Unlock()
+	return entry, nil
 }
 
 func readPublicKeyFile(path string) (string, error) {

@@ -36,6 +36,8 @@ type HealthStatus struct {
 	StartedAt               string `json:"startedAt"`
 	ConfigPath              string `json:"configPath,omitempty"`
 	Refreshing              bool   `json:"refreshing"`
+	RefreshDone             int    `json:"refreshDone,omitempty"`
+	RefreshTotal            int    `json:"refreshTotal,omitempty"`
 	LastRefreshAt           string `json:"lastRefreshAt,omitempty"`
 	PollingMode             string `json:"pollingMode,omitempty"`
 	EffectiveRefreshSeconds int    `json:"effectiveRefreshSeconds,omitempty"`
@@ -57,6 +59,8 @@ type Server struct {
 
 	mu                      sync.Mutex
 	refreshing              bool
+	refreshDone             int
+	refreshTotal            int
 	refreshWait             []chan struct{}
 	lastRefreshAt           time.Time
 	lastActiveAt            time.Time
@@ -220,11 +224,13 @@ func (s *Server) Serve(ctx context.Context) error {
 	if errors.Is(err, http.ErrServerClosed) {
 		<-shutdownDone
 		s.activeTasks.Wait()
+		s.console.Close()
 		return nil
 	}
 	s.TriggerShutdown()
 	<-shutdownDone
 	s.activeTasks.Wait()
+	s.console.Close()
 	return err
 }
 
@@ -462,6 +468,8 @@ func (s *Server) TriggerRefreshContext(ctx context.Context, wait bool) error {
 		}
 	}
 	s.refreshing = true
+	s.refreshDone = 0
+	s.refreshTotal = 0
 	var ch chan struct{}
 	if wait {
 		ch = make(chan struct{})
@@ -475,10 +483,67 @@ func (s *Server) TriggerRefreshContext(ctx context.Context, wait bool) error {
 		if sweepCtx == nil {
 			sweepCtx = context.Background()
 		}
-		_, _ = s.console.RefreshAllContext(sweepCtx)
+
+		var (
+			progMu      sync.Mutex
+			pending     []model.DeviceStatus
+			lastDone    int
+			lastTotal   int
+			flushStopCh = make(chan struct{})
+			flushDoneCh = make(chan struct{})
+		)
+		flushProgress := func() {
+			progMu.Lock()
+			if len(pending) == 0 {
+				progMu.Unlock()
+				return
+			}
+			batch := pending
+			pending = nil
+			done, total := lastDone, lastTotal
+			progMu.Unlock()
+			s.sse.Broadcast("devices_progress", map[string]any{
+				"completed": done,
+				"total":     total,
+				"statuses":  batch,
+			})
+		}
+		go func() {
+			defer close(flushDoneCh)
+			ticker := time.NewTicker(300 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ticker.C:
+					flushProgress()
+				case <-flushStopCh:
+					return
+				}
+			}
+		}()
+
+		_, _ = s.console.RefreshAllWithProgress(sweepCtx, func(done, total int, st model.DeviceStatus) {
+			s.mu.Lock()
+			s.refreshDone = done
+			s.refreshTotal = total
+			s.mu.Unlock()
+
+			progMu.Lock()
+			pending = append(pending, st)
+			lastDone = done
+			lastTotal = total
+			progMu.Unlock()
+		})
+
+		close(flushStopCh)
+		<-flushDoneCh
+		flushProgress()
+
 		now := s.now()
 		s.mu.Lock()
 		s.refreshing = false
+		s.refreshDone = 0
+		s.refreshTotal = 0
 		s.lastRefreshAt = now
 		waiters := s.refreshWait
 		s.refreshWait = nil
@@ -508,6 +573,8 @@ func (s *Server) health() HealthStatus {
 
 	s.mu.Lock()
 	refreshing := s.refreshing
+	refreshDone := s.refreshDone
+	refreshTotal := s.refreshTotal
 	last := s.lastRefreshAt
 	lastAct := s.lastActiveAt
 	mode, interval, _ := s.evaluateScheduleLocked(now, cfg)
@@ -530,6 +597,8 @@ func (s *Server) health() HealthStatus {
 		StartedAt:               s.startedAt.Format(time.RFC3339),
 		ConfigPath:              s.cfgPath,
 		Refreshing:              refreshing,
+		RefreshDone:             refreshDone,
+		RefreshTotal:            refreshTotal,
 		LastRefreshAt:           lastStr,
 		PollingMode:             mode,
 		EffectiveRefreshSeconds: int(interval / time.Second),

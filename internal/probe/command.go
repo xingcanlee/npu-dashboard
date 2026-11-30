@@ -32,10 +32,12 @@ _nsmi=$(command -v npu-smi 2>/dev/null)
 [ -x "$_nsmi" ] || _nsmi=/usr/local/sbin/npu-smi
 _t0=0
 _t1=0
+_nsmi_out=""
 if [ -x "$_nsmi" ]; then
   _t0=$(date +%s%N 2>/dev/null || echo 0)
-  "$_nsmi" info 2>&1
+  _nsmi_out=$("$_nsmi" info 2>&1)
   _t1=$(date +%s%N 2>/dev/null || echo 0)
+  printf '%s\n' "$_nsmi_out"
 else
   echo "npu-smi not found"
 fi
@@ -47,6 +49,13 @@ echo '@@D'
 docker ps -a --no-trunc --format '{{.ID}}#{{.Names}}#{{.Status}}#{{.Image}}#' 2>/dev/null
 echo '@@F'
 df -hP 2>&1
+echo '@@G'
+if [ -n "$_nsmi_out" ]; then
+  _pids=$(printf '%s\n' "$_nsmi_out" | awk -F'|' 'NF>=5 {c1=$2; gsub(/^[ \t\r]+|[ \t\r]+$/, "", c1); c2=$3; gsub(/^[ \t\r]+|[ \t\r]+$/, "", c2); if (c2 ~ /^[0-9]+$/ && (c1 ~ /^[0-9]+$/ || c1 ~ /^[0-9]+[ \t]+[0-9]+$/)) print c2}' | sort -u | head -n 200)
+  for _p in $_pids; do
+    echo "PIDREC|$_p|$(cat /proc/$_p/comm 2>/dev/null)|$(cat /proc/$_p/cgroup 2>/dev/null | tr '\n' ' ')"
+  done
+fi
 echo '@@E'
 `
 
@@ -67,7 +76,7 @@ crictl ps --no-trunc -o json 2>/dev/null | head -c 600000
 // ignored.
 func SplitProbeSections(text string) map[string]string {
 	out := map[string]string{
-		"M": "", "S": "", "P": "", "N": "", "C": "", "T": "", "D": "", "F": "",
+		"M": "", "S": "", "P": "", "N": "", "C": "", "T": "", "D": "", "F": "", "G": "",
 	}
 	current := ""
 	var builder strings.Builder

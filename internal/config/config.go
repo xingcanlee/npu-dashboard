@@ -30,10 +30,13 @@ type Config struct {
 // Store is the in-memory state over the config file, safe for concurrent
 // use. Statuses of devices are kept here as they arrive from probes.
 type Store struct {
-	mu       sync.RWMutex
-	path     string
-	cfg      Config
-	statuses map[string]*model.DeviceStatus
+	mu               sync.RWMutex
+	path             string
+	cfg              Config
+	statuses         map[string]*model.DeviceStatus
+	batchDepth       int
+	statusBatchDepth int
+	dirty            bool
 }
 
 func defaultSettings() model.Settings {
@@ -41,6 +44,7 @@ func defaultSettings() model.Settings {
 		RefreshSeconds:     model.DefaultRefreshSeconds,
 		IdleAfterMinutes:   model.DefaultIdleAfterMinutes,
 		IdleRefreshSeconds: model.DefaultIdleRefreshSeconds,
+		MaxConcurrency:     model.DefaultMaxConcurrency,
 		Theme:              "auto",
 		UpdatePolicy:       model.UpdatePolicyNotify,
 	}
@@ -220,6 +224,7 @@ func (s *Store) normalize() {
 		s.cfg.Settings.RefreshSeconds = 3600
 	}
 	normalizeIdlePolling(&s.cfg.Settings)
+	normalizeConcurrency(&s.cfg.Settings)
 	normalizeUpdatePolicy(&s.cfg.Settings)
 	if s.cfg.Settings.Port != 0 && (s.cfg.Settings.Port < 1024 || s.cfg.Settings.Port > 65535) {
 		s.cfg.Settings.Port = 0
@@ -269,6 +274,18 @@ func normalizeIdlePolling(in *model.Settings) {
 		in.IdleRefreshSeconds = 60
 	} else if in.IdleRefreshSeconds > 86400 {
 		in.IdleRefreshSeconds = 86400
+	}
+}
+
+func normalizeConcurrency(in *model.Settings) {
+	if in.MaxConcurrency <= 0 {
+		in.MaxConcurrency = model.DefaultMaxConcurrency
+		return
+	}
+	if in.MaxConcurrency < model.MinMaxConcurrency {
+		in.MaxConcurrency = model.MinMaxConcurrency
+	} else if in.MaxConcurrency > model.MaxAllowedConcurrency {
+		in.MaxConcurrency = model.MaxAllowedConcurrency
 	}
 }
 
@@ -322,6 +339,94 @@ func (s *Store) saveLocked() error {
 		return fmt.Errorf("保存配置失败: %w", err)
 	}
 	cleanup = false
+	return nil
+}
+
+func (s *Store) saveConfigOrDeferLocked() error {
+	if s.batchDepth > 0 {
+		s.dirty = true
+		return nil
+	}
+	s.dirty = false
+	if err := s.saveLocked(); err != nil {
+		s.dirty = true
+		return err
+	}
+	return nil
+}
+
+func (s *Store) saveStatusOrDeferLocked() error {
+	if s.batchDepth > 0 || s.statusBatchDepth > 0 {
+		s.dirty = true
+		return nil
+	}
+	return s.saveConfigOrDeferLocked()
+}
+
+// BeginBatch defers config persistence until the matching EndBatch call so
+// multi-device mutations coalesce into a single atomic file write.
+func (s *Store) BeginBatch() {
+	s.mu.Lock()
+	s.batchDepth++
+	s.mu.Unlock()
+}
+
+// EndBatch decrements the batch depth and flushes pending changes once the
+// outermost explicit batch completes.
+func (s *Store) EndBatch() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.batchDepth > 0 {
+		s.batchDepth--
+	}
+	if s.batchDepth == 0 && s.dirty {
+		s.dirty = false
+		if err := s.saveLocked(); err != nil {
+			s.dirty = true
+			return err
+		}
+	}
+	return nil
+}
+
+// BeginStatusBatch defers SetStatus persistence during a refresh sweep so
+// probing N devices results in a single config file save.
+func (s *Store) BeginStatusBatch() {
+	s.mu.Lock()
+	s.statusBatchDepth++
+	s.mu.Unlock()
+}
+
+// EndStatusBatch decrements the status batch depth and flushes pending updates
+// once no batch is active.
+func (s *Store) EndStatusBatch() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.statusBatchDepth > 0 {
+		s.statusBatchDepth--
+	}
+	if s.statusBatchDepth == 0 && s.batchDepth == 0 && s.dirty {
+		s.dirty = false
+		if err := s.saveLocked(); err != nil {
+			s.dirty = true
+			return err
+		}
+	}
+	return nil
+}
+
+// Flush immediately persists any deferred mutations.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.dirty {
+		return nil
+	}
+	s.dirty = false
+	if err := s.saveLocked(); err != nil {
+		s.dirty = true
+		return err
+	}
 	return nil
 }
 
@@ -418,7 +523,7 @@ func (s *Store) SetStatus(st model.DeviceStatus) {
 			d.LastError = st.Error
 		}
 		if prev == nil || prev.Online == st.Online {
-			_ = s.saveLocked()
+			_ = s.saveStatusOrDeferLocked()
 			return
 		}
 		kind := "online"
@@ -438,7 +543,7 @@ func (s *Store) SetStatus(st model.DeviceStatus) {
 		if len(s.cfg.Activity) > 80 {
 			s.cfg.Activity = s.cfg.Activity[len(s.cfg.Activity)-80:]
 		}
-		_ = s.saveLocked()
+		_ = s.saveStatusOrDeferLocked()
 		return
 	}
 }

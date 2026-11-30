@@ -1,6 +1,6 @@
 {
   "name": "npudash",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Ascend NPU cluster inspection CLI, adaptive background daemon, Web UI, and Agent Skill",
   "type": "module",
   "bin": {

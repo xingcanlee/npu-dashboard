@@ -169,7 +169,7 @@ func (a *App) cmdDraftApply() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览执行动作")
 	cmd.Flags().BoolVar(&noAuth, "no-auth", false, "仅写入设备清单，跳过 SSH 公钥部署与验证")
 	cmd.Flags().BoolVar(&deleteAfter, "delete-after", false, "全部成功后删除草稿")
-	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "并发执行数")
+	cmd.Flags().IntVar(&concurrency, "concurrency", model.DefaultBatchConcurrency, "并发执行数")
 	return cmd
 }
 

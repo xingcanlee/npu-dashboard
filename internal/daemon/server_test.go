@@ -1,10 +1,12 @@
 package daemon
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -564,5 +566,149 @@ func TestDaemonUpdateEndpointsAndManualPolicy(t *testing.T) {
 	_ = json.Unmarshal(ignRec.Body.Bytes(), &stResp)
 	if stResp.Data.IgnoredVersion != "9.9.9" {
 		t.Fatalf("ignoredVersion = %q, want 9.9.9", stResp.Data.IgnoredVersion)
+	}
+}
+
+func TestDaemonSettingsMaxConcurrencyRoundTrip(t *testing.T) {
+	_, handler, _ := setupTestServer(t)
+
+	putBody := bytes.NewBufferString(`{"refreshSeconds":30,"maxConcurrency":24,"theme":"auto"}`)
+	putReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:47821/api/settings", putBody)
+	putRec := httptest.NewRecorder()
+	handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/settings status = %d body=%s", putRec.Code, putRec.Body.String())
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:47821/api/settings", nil)
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/settings status = %d", getRec.Code)
+	}
+	var out struct {
+		OK   bool           `json:"ok"`
+		Data model.Settings `json:"data"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &out); err != nil || !out.OK {
+		t.Fatalf("unexpected /api/settings body: %s", getRec.Body.String())
+	}
+	if out.Data.MaxConcurrency != 24 {
+		t.Fatalf("MaxConcurrency = %d, want 24", out.Data.MaxConcurrency)
+	}
+}
+
+func TestDaemonRefreshProgressSSE(t *testing.T) {
+	srv, handler, _ := setupTestServer(t)
+
+	// Allocate two ephemeral ports and close them immediately so connection
+	// refused happens in milliseconds during ProbeDevice.
+	var closedPorts []int
+	for i := 0; i < 2; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		closedPorts = append(closedPorts, port)
+	}
+	keyPath := filepath.Join(t.TempDir(), "dummy_key")
+	// Write an empty dummy key; ProbeDevice fails fast on LoadSigner or connection refused.
+	if err := os.WriteFile(keyPath, []byte("invalid-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i, port := range closedPorts {
+		if _, err := srv.console.SaveDevice(model.DeviceInput{
+			Name:     "fast-fail-" + string(rune('a'+i)),
+			Host:     "127.0.0.1",
+			Port:     port,
+			Username: "root",
+			KeyPath:  keyPath,
+			Enabled:  true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := httptest.NewServer(handler)
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sseResp, err := (&http.Client{}).Do(sseReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sseResp.Body.Close()
+
+	type sseMsg struct {
+		event string
+		data  string
+	}
+	eventsCh := make(chan sseMsg, 16)
+	go func() {
+		scanner := bufio.NewScanner(sseResp.Body)
+		var curEvent, curData string
+		for scanner.Scan() {
+			line := scanner.Text()
+			switch {
+			case strings.HasPrefix(line, "event: "):
+				curEvent = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				curData = strings.TrimPrefix(line, "data: ")
+			case line == "":
+				if curEvent != "" {
+					eventsCh <- sseMsg{event: curEvent, data: curData}
+					curEvent, curData = "", ""
+				}
+			}
+		}
+	}()
+
+	// Wait for initial connected event before triggering refresh.
+	select {
+	case msg := <-eventsCh:
+		if msg.event != "connected" {
+			t.Fatalf("first SSE event = %q, want connected", msg.event)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for SSE connected event")
+	}
+
+	if err := srv.TriggerRefreshContext(ctx, true); err != nil {
+		t.Fatalf("TriggerRefreshContext failed: %v", err)
+	}
+
+	var sawProgress, sawDone bool
+	for !sawDone {
+		select {
+		case msg := <-eventsCh:
+			if msg.event == "devices_progress" {
+				var payload struct {
+					Completed int                  `json:"completed"`
+					Total     int                  `json:"total"`
+					Statuses  []model.DeviceStatus `json:"statuses"`
+				}
+				if err := json.Unmarshal([]byte(msg.data), &payload); err != nil {
+					t.Fatalf("invalid devices_progress JSON: %v", err)
+				}
+				if payload.Total != 2 || payload.Completed <= 0 || len(payload.Statuses) == 0 {
+					t.Fatalf("unexpected devices_progress payload: %+v", payload)
+				}
+				sawProgress = true
+			} else if msg.event == "refresh_done" {
+				sawDone = true
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for devices_progress/refresh_done (sawProgress=%v, sawDone=%v)", sawProgress, sawDone)
+		}
+	}
+	if !sawProgress {
+		t.Fatal("did not receive devices_progress SSE event during refresh")
 	}
 }

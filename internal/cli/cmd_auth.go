@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -128,39 +129,103 @@ func (a *App) cmdAuthVerify() *cobra.Command {
 					return err
 				}
 				type verifyItem struct {
-					DeviceID string `json:"deviceId"`
-					Name     string `json:"name"`
-					Host     string `json:"host"`
-					OK       bool   `json:"ok"`
-					Message  string `json:"message,omitempty"`
+					DeviceID  string `json:"deviceId"`
+					Name      string `json:"name"`
+					Host      string `json:"host"`
+					OK        bool   `json:"ok"`
+					Message   string `json:"message,omitempty"`
 					ErrorKind string `json:"errorKind,omitempty"`
 				}
-				var results []verifyItem
-				for _, dv := range views {
-					var res model.ConnectionResult
-					var vErr error
+				results := make([]verifyItem, len(views))
+				if len(views) > 0 {
 					if a.Direct {
 						c, _, _, err := a.openDirect()
 						if err != nil {
 							return err
 						}
-						res, vErr = c.VerifyDevice(dv.Device.ID)
+						c.BeginBatch()
+						defer func() { _ = c.EndBatch() }()
+						workers := c.Settings().MaxConcurrency
+						if workers <= 0 {
+							workers = model.DefaultMaxConcurrency
+						}
+						if workers > model.MaxAllowedConcurrency {
+							workers = model.MaxAllowedConcurrency
+						}
+						if workers > len(views) {
+							workers = len(views)
+						}
+						sem := make(chan struct{}, workers)
+						var wg sync.WaitGroup
+						for i, dv := range views {
+							wg.Add(1)
+							go func(idx int, view model.DeviceView) {
+								defer wg.Done()
+								sem <- struct{}{}
+								defer func() { <-sem }()
+								res, vErr := c.VerifyDevice(view.Device.ID)
+								item := verifyItem{DeviceID: view.Device.ID, Name: view.Device.Name, Host: view.Device.Host}
+								if vErr != nil {
+									item.Message = vErr.Error()
+									item.ErrorKind = toCLIError(vErr).Code
+								} else {
+									item.OK = true
+									item.Message = res.Message
+								}
+								results[idx] = item
+							}(i, dv)
+						}
+						wg.Wait()
 					} else {
 						client, _, err := a.daemonClient()
 						if err != nil {
 							return err
 						}
-						vErr = client.DoWithTimeout(daemon.LongRequestTimeout, http.MethodPost, "/api/devices/"+url.PathEscape(dv.Device.ID)+"/verify", nil, &res)
+						ids := make([]string, len(views))
+						hostByID := make(map[string]string, len(views))
+						nameByID := make(map[string]string, len(views))
+						for i, dv := range views {
+							ids[i] = dv.Device.ID
+							hostByID[dv.Device.ID] = dv.Device.Host
+							nameByID[dv.Device.ID] = dv.Device.Name
+						}
+						var batchResp struct {
+							Results []struct {
+								ID        string `json:"id"`
+								Name      string `json:"name"`
+								OK        bool   `json:"ok"`
+								Message   string `json:"message"`
+								Error     string `json:"error"`
+								ErrorKind string `json:"errorKind"`
+							} `json:"results"`
+						}
+						if err := client.DoWithTimeout(daemon.LongRequestTimeout, http.MethodPost, "/api/devices/batch", map[string]any{
+							"action": "verify",
+							"ids":    ids,
+						}, &batchResp); err != nil {
+							return err
+						}
+						results = make([]verifyItem, 0, len(batchResp.Results))
+						for _, r := range batchResp.Results {
+							name := r.Name
+							if name == "" {
+								name = nameByID[r.ID]
+							}
+							item := verifyItem{
+								DeviceID: r.ID,
+								Name:     name,
+								Host:     hostByID[r.ID],
+								OK:       r.OK,
+							}
+							if r.OK {
+								item.Message = r.Message
+							} else {
+								item.Message = r.Error
+								item.ErrorKind = r.ErrorKind
+							}
+							results = append(results, item)
+						}
 					}
-					item := verifyItem{DeviceID: dv.Device.ID, Name: dv.Device.Name, Host: dv.Device.Host}
-					if vErr != nil {
-						item.Message = vErr.Error()
-						item.ErrorKind = toCLIError(vErr).Code
-					} else {
-						item.OK = true
-						item.Message = res.Message
-					}
-					results = append(results, item)
 				}
 				return a.emitSuccess(results, func(w io.Writer) {
 					tw := newTable(w)

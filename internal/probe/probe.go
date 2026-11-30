@@ -23,6 +23,12 @@ var (
 // and returns it as a status, offline with the classified error when
 // anything on the way failed.
 func ProbeDevice(ctx context.Context, device model.Device) model.DeviceStatus {
+	return ProbeDeviceWithPool(ctx, device, nil)
+}
+
+// ProbeDeviceWithPool collects one inspection of device, reusing an existing
+// pooled SSH connection when pool is non-nil.
+func ProbeDeviceWithPool(ctx context.Context, device model.Device, pool *remote.Pool) model.DeviceStatus {
 	start := time.Now()
 	status := model.DeviceStatus{
 		ID: device.ID, Name: device.Name, Host: device.Host, Username: device.Username,
@@ -34,12 +40,24 @@ func ProbeDevice(ctx context.Context, device model.Device) model.DeviceStatus {
 		Containers: []model.ContainerInfo{},
 		Disks:      []model.DiskInfo{},
 	}
-	client, err := remote.ConnectDevice(ctx, device)
+	var (
+		client remote.Client
+		err    error
+	)
+	if pool != nil {
+		client, err = pool.ConnectDevice(ctx, device)
+	} else {
+		client, err = remote.ConnectDevice(ctx, device)
+	}
 	if err != nil {
 		return offlineStatus(status, start, err)
 	}
 	defer client.Close()
 
+	return probeWithClient(ctx, device, client, status, start)
+}
+
+func probeWithClient(ctx context.Context, device model.Device, client remote.Client, status model.DeviceStatus, start time.Time) model.DeviceStatus {
 	stdout, stderr, err := client.Run(ctx, probeCommand, 32*time.Second)
 	if err != nil {
 		return offlineStatus(status, start, err)
@@ -88,8 +106,17 @@ func ProbeDevice(ctx context.Context, device model.Device) model.DeviceStatus {
 	status.Containers = npu.ParseDocker(sections["D"])
 	status.Disks = npu.ParseDisks(sections["F"])
 	if len(status.Processes) > 0 {
-		status.Containers = enrichContainers(ctx, client, status.Processes, status.Containers)
-		status.Processes = mapProcessOwners(ctx, client, status.Processes, status.Containers)
+		cgroupMap := parseCgroupRecords(sections["G"])
+		missingPIDs := collectMissingPIDs(status.Processes, cgroupMap)
+		if len(missingPIDs) > 0 {
+			if stdout, _, cErr := client.Run(ctx, buildCgroupCommand(missingPIDs), 12*time.Second); cErr == nil {
+				for pid, cg := range parseCgroupRecords(stdout) {
+					cgroupMap[pid] = cg
+				}
+			}
+		}
+		status.Containers = enrichContainersFromCgroups(ctx, client, cgroupMap, status.Containers)
+		status.Processes = mapProcessOwnersFromCgroups(status.Processes, cgroupMap, status.Containers)
 	}
 	status.Cards = npu.BuildCards(status.Chips, status.Processes, nil)
 	status.CardTotal = len(status.Cards)
@@ -168,27 +195,59 @@ func parseMeta(status *model.DeviceStatus, text string) {
 	}
 }
 
-// enrichContainers adds the containers the plain docker ps could not see,
-// when the processes on the NPU belong to container IDs it does not know.
-func enrichContainers(ctx context.Context, client remote.Client, processes []model.NpuProcess, known []model.ContainerInfo) []model.ContainerInfo {
-	byID := map[string]model.ContainerInfo{}
-	for _, container := range known {
-		byID[container.ID] = container
+func parseCgroupRecords(text string) map[int]string {
+	records := map[int]string{}
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, "PIDREC|") {
+			continue
+		}
+		cols := strings.SplitN(line, "|", 4)
+		if len(cols) < 4 {
+			continue
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(cols[1]))
+		if err != nil || pid <= 0 {
+			continue
+		}
+		records[pid] = cols[3]
 	}
-	pids := []string{}
+	return records
+}
+
+func collectMissingPIDs(processes []model.NpuProcess, existing map[int]string) []string {
+	seen := make(map[int]bool, len(processes))
+	pids := make([]string, 0, len(processes))
 	for _, process := range processes {
+		if process.PID <= 0 || seen[process.PID] {
+			continue
+		}
+		seen[process.PID] = true
+		if _, ok := existing[process.PID]; ok {
+			continue
+		}
 		pids = append(pids, strconv.Itoa(process.PID))
 		if len(pids) >= 200 {
 			break
 		}
 	}
-	command := buildCgroupCommand(pids)
-	stdout, _, err := client.Run(ctx, command, 12*time.Second)
-	if err != nil {
-		return known
+	return pids
+}
+
+// enrichContainersFromCgroups adds containers that plain docker ps could not
+// see, when cgroup paths reference container IDs absent from known.
+func enrichContainersFromCgroups(ctx context.Context, client remote.Client, cgroupMap map[int]string, known []model.ContainerInfo) []model.ContainerInfo {
+	byID := map[string]model.ContainerInfo{}
+	for _, container := range known {
+		byID[container.ID] = container
 	}
+	seenCID := map[string]bool{}
 	missing := []string{}
-	for _, cid := range cgroupIDs(stdout) {
+	for _, cg := range cgroupMap {
+		cid := cgroupCIDRE.FindString(cg)
+		if cid == "" || seenCID[cid] {
+			continue
+		}
+		seenCID[cid] = true
 		if _, ok := byID[cid]; !ok {
 			missing = append(missing, cid)
 		}
@@ -224,51 +283,12 @@ func buildCgroupCommand(pids []string) string {
 		"echo \"PIDREC|$p|$(cat /proc/$p/comm 2>/dev/null)|$(cat /proc/$p/cgroup 2>/dev/null | tr '\\n' ' ')\"; done"
 }
 
-func cgroupIDs(text string) []string {
-	seen := map[string]bool{}
-	out := []string{}
-	for _, line := range strings.Split(text, "\n") {
-		if !strings.HasPrefix(line, "PIDREC|") {
-			continue
-		}
-		cid := cgroupCIDRE.FindString(line)
-		if cid != "" && !seen[cid] {
-			seen[cid] = true
-			out = append(out, cid)
-		}
-	}
-	return out
-}
-
-// mapProcessOwners names what each NPU process belongs to: a container
-// seen in the listings, a Kubernetes pod, or the host itself.
-func mapProcessOwners(ctx context.Context, client remote.Client, processes []model.NpuProcess, containers []model.ContainerInfo) []model.NpuProcess {
+// mapProcessOwnersFromCgroups names what each NPU process belongs to: a
+// container seen in the listings, a Kubernetes pod, or the host itself.
+func mapProcessOwnersFromCgroups(processes []model.NpuProcess, records map[int]string, containers []model.ContainerInfo) []model.NpuProcess {
 	byID := map[string]model.ContainerInfo{}
 	for _, container := range containers {
 		byID[container.ID] = container
-	}
-	pids := []string{}
-	for _, process := range processes {
-		pids = append(pids, strconv.Itoa(process.PID))
-		if len(pids) >= 200 {
-			break
-		}
-	}
-	stdout, _, err := client.Run(ctx, buildCgroupCommand(pids), 12*time.Second)
-	if err != nil {
-		return processes
-	}
-	records := map[int]string{}
-	for _, line := range strings.Split(stdout, "\n") {
-		if !strings.HasPrefix(line, "PIDREC|") {
-			continue
-		}
-		cols := strings.SplitN(line, "|", 4)
-		if len(cols) < 4 {
-			continue
-		}
-		pid, _ := strconv.Atoi(strings.TrimSpace(cols[1]))
-		records[pid] = cols[3]
 	}
 	for i := range processes {
 		process := &processes[i]

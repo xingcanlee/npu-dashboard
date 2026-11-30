@@ -52,7 +52,7 @@ jobs:
       - name: Build cross-platform release archives
         run: |
           mkdir -p release-assets
-          RAW_TAG="${GITHUB_REF_NAME:-v2.0.1}"
+          RAW_TAG="${GITHUB_REF_NAME:-v2.1.0}"
           APP_VER="${RAW_TAG#v}"
           build_target() {
             goos="$1"

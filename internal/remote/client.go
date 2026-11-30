@@ -29,7 +29,7 @@ func ConnectDevice(ctx context.Context, device model.Device) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client, _, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, "", 12*time.Second)
+	client, _, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, "", 8*time.Second)
 	if err != nil {
 		return nil, err
 	}

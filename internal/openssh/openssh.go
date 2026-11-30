@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"npu-dashboard/internal/model"
@@ -61,7 +62,7 @@ func Discover(ctx context.Context, path string) ([]model.SSHHost, error) {
 		return nil, fmt.Errorf("无法读取 SSH 配置：%w", err)
 	}
 	seen := map[string]bool{}
-	hosts := []model.SSHHost{}
+	profiles := []model.SSHProfile{}
 	for _, alias := range aliases {
 		if seen[strings.ToLower(alias)] {
 			continue
@@ -71,11 +72,35 @@ func Discover(ctx context.Context, path string) ([]model.SSHHost, error) {
 		if err := ValidateProfile(profile); err != nil {
 			continue
 		}
-		host, err := Resolve(ctx, profile)
-		if err != nil {
-			host = model.SSHHost{Profile: profile, Error: err.Error()}
+		profiles = append(profiles, profile)
+	}
+	hosts := make([]model.SSHHost, len(profiles))
+	if len(profiles) > 0 {
+		workers := model.DefaultOpenSSHConcurrency
+		if workers > len(profiles) {
+			workers = len(profiles)
 		}
-		hosts = append(hosts, host)
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for i, profile := range profiles {
+			wg.Add(1)
+			go func(idx int, prof model.SSHProfile) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					hosts[idx] = model.SSHHost{Profile: prof, Error: commandError(ctx, "", ctx.Err()).Error()}
+					return
+				}
+				host, err := Resolve(ctx, prof)
+				if err != nil {
+					host = model.SSHHost{Profile: prof, Error: err.Error()}
+				}
+				hosts[idx] = host
+			}(i, profile)
+		}
+		wg.Wait()
 	}
 	sort.SliceStable(hosts, func(i, j int) bool { return hosts[i].Profile.Alias < hosts[j].Profile.Alias })
 	return hosts, nil

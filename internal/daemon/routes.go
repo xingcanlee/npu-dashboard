@@ -350,52 +350,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 			writeAPIError(w, http.StatusBadRequest, "validation", "请求 JSON 格式无效", "")
 			return
 		}
-		hosts, err := s.console.DiscoverSSHHosts(body.ConfigPath)
+		results, err := s.console.ImportSSHHosts(r.Context(), body.ConfigPath, body.Aliases, body.Verify)
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "validation", err.Error(), "")
 			return
-		}
-		wanted := map[string]bool{}
-		for _, a := range body.Aliases {
-			wanted[strings.ToLower(strings.TrimSpace(a))] = true
-		}
-		type itemResult struct {
-			Alias   string `json:"alias"`
-			Host    string `json:"host"`
-			Skipped bool   `json:"skipped,omitempty"`
-			OK      bool   `json:"ok"`
-			Error   string `json:"error,omitempty"`
-			DeviceID string `json:"deviceId,omitempty"`
-		}
-		results := []itemResult{}
-		for _, h := range hosts {
-			if len(wanted) > 0 && !wanted[strings.ToLower(h.Profile.Alias)] {
-				continue
-			}
-			if h.Existing {
-				results = append(results, itemResult{Alias: h.Profile.Alias, Host: h.Host, Skipped: true, OK: true})
-				continue
-			}
-			if h.Error != "" {
-				results = append(results, itemResult{Alias: h.Profile.Alias, Host: h.Host, Error: h.Error})
-				continue
-			}
-			view, err := s.console.SaveDevice(model.DeviceInput{
-				Name:       h.Profile.Alias,
-				SSHProfile: h.Profile,
-				Enabled:    true,
-			})
-			if err != nil {
-				results = append(results, itemResult{Alias: h.Profile.Alias, Host: h.Host, Error: err.Error()})
-				continue
-			}
-			if body.Verify {
-				if _, vErr := s.console.VerifyDevice(view.Device.ID); vErr != nil {
-					results = append(results, itemResult{Alias: h.Profile.Alias, Host: h.Host, DeviceID: view.Device.ID, Error: vErr.Error()})
-					continue
-				}
-			}
-			results = append(results, itemResult{Alias: h.Profile.Alias, Host: h.Host, DeviceID: view.Device.ID, OK: true})
 		}
 		s.sse.Broadcast("device_updated", map[string]any{"imported": len(results)})
 		writeJSON(w, http.StatusOK, results)
@@ -560,10 +518,12 @@ type batchDeviceRequest struct {
 }
 
 type batchDeviceRowResult struct {
-	ID    string `json:"id"`
-	Name  string `json:"name,omitempty"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	OK        bool   `json:"ok"`
+	Message   string `json:"message,omitempty"`
+	Error     string `json:"error,omitempty"`
+	ErrorKind string `json:"errorKind,omitempty"`
 }
 
 func (s *Server) handleBatchDevices(w http.ResponseWriter, r *http.Request) {
@@ -662,8 +622,17 @@ func (s *Server) handleBatchDevices(w http.ResponseWriter, r *http.Request) {
 		return out
 	}
 
+	s.console.BeginBatch()
+	defer func() { _ = s.console.EndBatch() }()
+
 	if body.Action == "refresh" || body.Action == "verify" {
-		workers := 4
+		workers := s.console.Settings().MaxConcurrency
+		if workers <= 0 {
+			workers = model.DefaultMaxConcurrency
+		}
+		if workers > model.MaxAllowedConcurrency {
+			workers = model.MaxAllowedConcurrency
+		}
 		if len(ids) < workers {
 			workers = len(ids)
 		}
@@ -688,10 +657,12 @@ func (s *Server) handleBatchDevices(w http.ResponseWriter, r *http.Request) {
 						out.OK = true
 					}
 				} else {
-					if _, err := s.console.VerifyDevice(dev.ID); err != nil {
+					if res, err := s.console.VerifyDevice(dev.ID); err != nil {
 						out.Error = err.Error()
+						out.ErrorKind = console.ErrorKind(err)
 					} else {
 						out.OK = true
+						out.Message = res.Message
 					}
 				}
 				results[idx] = out

@@ -506,9 +506,23 @@ export function BatchDraftsPage({
     try {
       const res = await api.importSSH(discoveredSshPath, aliases, true);
       const okCount = res.filter((r) => r.ok && !r.skipped).length;
+      const handledAliases = new Set(res.filter((r) => r.ok).map((r) => r.alias.toLowerCase()));
+      setSshHosts((prev) =>
+        prev.map((h) =>
+          handledAliases.has(h.Profile.alias.toLowerCase()) ? { ...h, Existing: true } : h,
+        ),
+      );
+      setSelectedAliases((prev) => {
+        const next = { ...prev };
+        for (const k of Object.keys(next)) {
+          if (handledAliases.has(k.toLowerCase())) {
+            delete next[k];
+          }
+        }
+        return next;
+      });
       onReload();
       onNotify(`已导入并验证 ${okCount}/${res.length} 台 OpenSSH 主机`);
-      await handleDiscoverSSH(discoveredSshPath);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {

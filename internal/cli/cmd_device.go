@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -186,11 +187,11 @@ func (a *App) cmdDeviceImportSSH() *cobra.Command {
 				if err != nil {
 					return err
 				}
-				hosts, err := c.DiscoverSSHHosts(cfgPath)
-				if err != nil {
-					return err
-				}
 				if dryRun {
+					hosts, err := c.DiscoverSSHHosts(cfgPath)
+					if err != nil {
+						return err
+					}
 					return a.emitSuccess(hosts, func(w io.Writer) {
 						tw := newTable(w)
 						fmt.Fprintln(tw, "ALIAS\tHOST\tPORT\tUSER\tEXISTING\tERROR")
@@ -201,47 +202,17 @@ func (a *App) cmdDeviceImportSSH() *cobra.Command {
 						_ = tw.Flush()
 					})
 				}
-				wanted := map[string]bool{}
+				var flatAliases []string
 				for _, al := range aliases {
 					for _, part := range strings.Split(al, ",") {
 						if t := strings.TrimSpace(part); t != "" {
-							wanted[strings.ToLower(t)] = true
+							flatAliases = append(flatAliases, t)
 						}
 					}
 				}
-				type resItem struct {
-					Alias    string `json:"alias"`
-					Host     string `json:"host"`
-					Skipped  bool   `json:"skipped,omitempty"`
-					OK       bool   `json:"ok"`
-					Error    string `json:"error,omitempty"`
-					DeviceID string `json:"deviceId,omitempty"`
-				}
-				var results []resItem
-				for _, h := range hosts {
-					if len(wanted) > 0 && !wanted[strings.ToLower(h.Profile.Alias)] {
-						continue
-					}
-					if h.Existing {
-						results = append(results, resItem{Alias: h.Profile.Alias, Host: h.Host, Skipped: true, OK: true})
-						continue
-					}
-					if h.Error != "" {
-						results = append(results, resItem{Alias: h.Profile.Alias, Host: h.Host, Error: h.Error})
-						continue
-					}
-					v, err := c.SaveDevice(model.DeviceInput{Name: h.Profile.Alias, SSHProfile: h.Profile, Enabled: true})
-					if err != nil {
-						results = append(results, resItem{Alias: h.Profile.Alias, Host: h.Host, Error: err.Error()})
-						continue
-					}
-					if verify {
-						if _, vErr := c.VerifyDevice(v.Device.ID); vErr != nil {
-							results = append(results, resItem{Alias: h.Profile.Alias, Host: h.Host, DeviceID: v.Device.ID, Error: vErr.Error()})
-							continue
-						}
-					}
-					results = append(results, resItem{Alias: h.Profile.Alias, Host: h.Host, DeviceID: v.Device.ID, OK: true})
+				results, err := c.ImportSSHHosts(context.Background(), cfgPath, flatAliases, verify)
+				if err != nil {
+					return err
 				}
 				return a.emitSuccess(results, func(w io.Writer) {
 					fmt.Fprintf(w, "处理 %d 台 OpenSSH 主机\n", len(results))

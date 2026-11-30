@@ -47,6 +47,8 @@ type Tracker struct {
 	statePath   string
 	historyPath string
 	states      map[string]StateEntry
+	batchDepth  int
+	dirty       bool
 }
 
 // NewTracker loads persisted idle state under dir and reconciles it against
@@ -173,6 +175,45 @@ func (t *Tracker) reconcileWithHistory(nowUnix int64) {
 	}
 }
 
+// BeginBatch defers idle-state.json persistence until the matching EndBatch
+// call so multi-device sweeps coalesce into a single write.
+func (t *Tracker) BeginBatch() {
+	t.mu.Lock()
+	t.batchDepth++
+	t.mu.Unlock()
+}
+
+// EndBatch decrements the batch depth and flushes dirty idle state to disk once
+// the outermost batch ends.
+func (t *Tracker) EndBatch() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.batchDepth > 0 {
+		t.batchDepth--
+	}
+	if t.batchDepth == 0 && t.dirty {
+		t.dirty = false
+		if err := t.saveStateLocked(); err != nil {
+			t.dirty = true
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Tracker) saveStateOrDeferLocked() error {
+	if t.batchDepth > 0 {
+		t.dirty = true
+		return nil
+	}
+	t.dirty = false
+	if err := t.saveStateLocked(); err != nil {
+		t.dirty = true
+		return err
+	}
+	return nil
+}
+
 // ResetDevice clears any ongoing idle streak for id (used when a device's
 // target host/port/profile changes).
 func (t *Tracker) ResetDevice(id string) {
@@ -183,7 +224,7 @@ func (t *Tracker) ResetDevice(id string) {
 	defer t.mu.Unlock()
 	if _, ok := t.states[id]; ok {
 		delete(t.states, id)
-		_ = t.saveStateLocked()
+		_ = t.saveStateOrDeferLocked()
 	}
 }
 
@@ -208,7 +249,7 @@ func (t *Tracker) ObserveAt(status *model.DeviceStatus, now time.Time) {
 		if ok {
 			entry.Miss++
 			t.states[status.ID] = entry
-			_ = t.saveStateLocked()
+			_ = t.saveStateOrDeferLocked()
 			applyStatusIdle(status, entry, nowUnix)
 		}
 		return
@@ -228,7 +269,7 @@ func (t *Tracker) ObserveAt(status *model.DeviceStatus, now time.Time) {
 		if !ok {
 			entry = StateEntry{Since: nowUnix, LastOK: nowUnix, Miss: 0}
 			t.states[status.ID] = entry
-			_ = t.saveStateLocked()
+			_ = t.saveStateOrDeferLocked()
 			_ = t.appendHistoryLocked(HistoryEvent{
 				Time:     nowUnix,
 				DeviceID: status.ID,
@@ -239,7 +280,7 @@ func (t *Tracker) ObserveAt(status *model.DeviceStatus, now time.Time) {
 			entry.LastOK = nowUnix
 			entry.Miss = 0
 			t.states[status.ID] = entry
-			_ = t.saveStateLocked()
+			_ = t.saveStateOrDeferLocked()
 		}
 		applyStatusIdle(status, entry, nowUnix)
 		return
@@ -248,7 +289,7 @@ func (t *Tracker) ObserveAt(status *model.DeviceStatus, now time.Time) {
 	// Busy by someone else -> break continuous idle streak.
 	if _, ok := t.states[status.ID]; ok {
 		delete(t.states, status.ID)
-		_ = t.saveStateLocked()
+		_ = t.saveStateOrDeferLocked()
 	}
 	_ = t.appendHistoryLocked(HistoryEvent{
 		Time:      nowUnix,

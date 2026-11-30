@@ -37,6 +37,16 @@ const UPDATE_POLICY_OPTIONS: SelectOption[] = [
   { value: 'manual', label: '仅手动检查' },
 ];
 
+const CONCURRENCY_OPTIONS: SelectOption[] = [
+  { value: '4', label: '4 路' },
+  { value: '8', label: '8 路' },
+  { value: '16', label: '16 路（默认）' },
+  { value: '24', label: '24 路' },
+  { value: '32', label: '32 路' },
+  { value: '48', label: '48 路' },
+  { value: '64', label: '64 路' },
+];
+
 export function ActivitySettingsPage({
   settings,
   keys,
@@ -109,6 +119,14 @@ export function ActivitySettingsPage({
   }, [idleRefreshValue]);
 
   const idleBackoffDisabled = idleRefreshValue === '-2';
+
+  const maxConcurrencyValue = String(form.maxConcurrency || 16);
+  const maxConcurrencyOptions = useMemo(() => {
+    if (CONCURRENCY_OPTIONS.some((o) => o.value === maxConcurrencyValue)) {
+      return CONCURRENCY_OPTIONS;
+    }
+    return [{ value: maxConcurrencyValue, label: `${maxConcurrencyValue} 路（当前）` }, ...CONCURRENCY_OPTIONS];
+  }, [maxConcurrencyValue]);
 
   const handleSave = async () => {
     setSaving(true);
@@ -233,20 +251,33 @@ export function ActivitySettingsPage({
             </div>
           </div>
 
-          <div>
-            <label className="font-medium">版本更新策略</label>
-            <div className="mt-1">
-              <BaseSelect
-                className="w-full"
-                value={form.updatePolicy || 'notify'}
-                onValueChange={(v) => updateForm({ updatePolicy: v })}
-                options={UPDATE_POLICY_OPTIONS}
-              />
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div>
+              <label className="font-medium">版本更新策略</label>
+              <div className="mt-1">
+                <BaseSelect
+                  className="w-full"
+                  value={form.updatePolicy || 'notify'}
+                  onValueChange={(v) => updateForm({ updatePolicy: v })}
+                  options={UPDATE_POLICY_OPTIONS}
+                />
+              </div>
             </div>
-            <p className="mt-1 text-[13px] text-[var(--text-muted)]">
-              默认每隔 6 小时静默检查一次；选择「空闲时自动更新」将在无人使用且无巡检任务时自动完成升级与重启。
-            </p>
+            <div>
+              <label className="font-medium">最大并发巡检数</label>
+              <div className="mt-1">
+                <BaseSelect
+                  className="w-full"
+                  value={maxConcurrencyValue}
+                  onValueChange={(v) => updateForm({ maxConcurrency: Number(v) || 16 })}
+                  options={maxConcurrencyOptions}
+                />
+              </div>
+            </div>
           </div>
+          <p className="-mt-1 text-[13px] text-[var(--text-muted)]">
+            版本检查默认每隔 6 小时静默运行一次；并发数控制全量巡检与批量操作同时连接的主机上限（1–64）。
+          </p>
 
           <div className="pt-1">
             <button

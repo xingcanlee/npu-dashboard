@@ -2,6 +2,7 @@ package openssh
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,5 +130,36 @@ func TestAliasEnumerationResolvesRelativeIncludesAgainstBaseDir(t *testing.T) {
 func TestProfileRejectsOptionLikeAlias(t *testing.T) {
 	if err := ValidateProfile(model.SSHProfile{Alias: "-oProxyCommand=bad", ConfigPath: filepath.Join(t.TempDir(), "config")}); err == nil {
 		t.Fatal("accepted an option as an SSH destination")
+	}
+}
+
+func TestDiscoverResolvesManyAliasesConcurrently(t *testing.T) {
+	if _, err := exec.LookPath("ssh"); err != nil {
+		t.Skip("OpenSSH is not installed")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	var sb strings.Builder
+	for i := 1; i <= 12; i++ {
+		fmt.Fprintf(&sb, "Host node-%02d\n HostName 192.0.2.%d\n User ops\n Port %d\n", i, i, 2200+i)
+	}
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := sshkey.ProtectPrivateFile(path); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := Discover(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 12 {
+		t.Fatalf("hosts len = %d, want 12", len(hosts))
+	}
+	for i, h := range hosts {
+		wantAlias := fmt.Sprintf("node-%02d", i+1)
+		if h.Error != "" || h.Profile.Alias != wantAlias || h.Port != 2201+i {
+			t.Fatalf("host[%d] = %+v, want alias %s port %d", i, h, wantAlias, 2201+i)
+		}
 	}
 }

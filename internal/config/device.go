@@ -89,7 +89,7 @@ func (s *Store) UpsertDevice(in model.DeviceInput) (model.Device, error) {
 	} else {
 		s.cfg.Devices = append(s.cfg.Devices, device)
 	}
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveConfigOrDeferLocked(); err != nil {
 		return model.Device{}, err
 	}
 	return device, nil
@@ -158,7 +158,7 @@ func (s *Store) RemoveDevice(id string) error {
 	}
 	s.cfg.Devices = append([]model.Device(nil), next...)
 	delete(s.statuses, id)
-	return s.saveLocked()
+	return s.saveConfigOrDeferLocked()
 }
 
 // SetEnabled turns a device's scheduled probing on or off.
@@ -168,7 +168,7 @@ func (s *Store) SetEnabled(id string, enabled bool) error {
 	for i := range s.cfg.Devices {
 		if s.cfg.Devices[i].ID == id {
 			s.cfg.Devices[i].Enabled = enabled
-			return s.saveLocked()
+			return s.saveConfigOrDeferLocked()
 		}
 	}
 	return errors.New("设备不存在")
@@ -183,6 +183,7 @@ func (s *Store) SaveSettings(in model.Settings) (model.Settings, error) {
 		in.RefreshSeconds = 3600
 	}
 	normalizeIdlePolling(&in)
+	normalizeConcurrency(&in)
 	normalizeUpdatePolicy(&in)
 	if in.Port != 0 && (in.Port < 1024 || in.Port > 65535) {
 		return model.Settings{}, errors.New("后台端口必须在 1024–65535 之间（或设为 0 使用默认端口）")
@@ -197,7 +198,9 @@ func (s *Store) SaveSettings(in model.Settings) (model.Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cfg.Settings = in
+	s.dirty = false
 	if err := s.saveLocked(); err != nil {
+		s.dirty = true
 		return model.Settings{}, err
 	}
 	return in, nil
@@ -232,7 +235,7 @@ func (s *Store) MarkVerified(id, keyPath, fingerprint string) (model.Device, err
 		if len(s.cfg.Activity) > 80 {
 			s.cfg.Activity = s.cfg.Activity[len(s.cfg.Activity)-80:]
 		}
-		if err := s.saveLocked(); err != nil {
+		if err := s.saveConfigOrDeferLocked(); err != nil {
 			return model.Device{}, err
 		}
 		return *d, nil
@@ -254,7 +257,7 @@ func (s *Store) ClearHostFingerprint(id string) (model.Device, error) {
 		d.KeyInstalled = false
 		d.LastVerifiedAt = ""
 		d.LastError = ""
-		if err := s.saveLocked(); err != nil {
+		if err := s.saveConfigOrDeferLocked(); err != nil {
 			return model.Device{}, err
 		}
 		return *d, nil
@@ -277,5 +280,5 @@ func (s *Store) AddActivity(kind, deviceID, deviceName, message string) {
 	if len(s.cfg.Activity) > 80 {
 		s.cfg.Activity = s.cfg.Activity[len(s.cfg.Activity)-80:]
 	}
-	_ = s.saveLocked()
+	_ = s.saveConfigOrDeferLocked()
 }

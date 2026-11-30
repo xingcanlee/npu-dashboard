@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"npu-dashboard/internal/config"
@@ -30,12 +31,45 @@ import (
 type Console struct {
 	store *config.Store
 	idle  *idle.Tracker
+	pool  *remote.Pool
 }
 
 // New returns the console over a store.
 func New(store *config.Store) *Console {
 	tracker, _ := idle.NewTracker(store.Dir())
-	return &Console{store: store, idle: tracker}
+	return &Console{
+		store: store,
+		idle:  tracker,
+		pool:  remote.NewPool(3 * time.Minute),
+	}
+}
+
+// Close releases pooled SSH connections held by Console.
+func (c *Console) Close() {
+	if c != nil && c.pool != nil {
+		_ = c.pool.Close()
+	}
+}
+
+// BeginBatch defers config and idle state persistence until EndBatch so bulk
+// mutations flush in a single write.
+func (c *Console) BeginBatch() {
+	c.store.BeginBatch()
+	if c.idle != nil {
+		c.idle.BeginBatch()
+	}
+}
+
+// EndBatch flushes any deferred config and idle state writes.
+func (c *Console) EndBatch() error {
+	var idleErr error
+	if c.idle != nil {
+		idleErr = c.idle.EndBatch()
+	}
+	if err := c.store.EndBatch(); err != nil {
+		return err
+	}
+	return idleErr
 }
 
 // ConfigDir returns the directory storing the active configuration and state.
@@ -111,6 +145,26 @@ func (c *Console) view(device model.Device, keys []model.SSHKey) model.DeviceVie
 			key := keys[i]
 			view.Key = &key
 			break
+		}
+	}
+	return view
+}
+
+func (c *Console) viewSingle(device model.Device) model.DeviceView {
+	st := c.store.Status(device.ID)
+	if st != nil && c.idle != nil {
+		c.idle.Attach(st, time.Now())
+	}
+	view := model.DeviceView{Device: device, Status: st}
+	path := device.KeyPath
+	if path == "" {
+		path = c.store.Settings().DefaultKeyPath
+	}
+	if path != "" {
+		if resolved, err := model.ValidateKeyPath(path); err == nil && resolved != "" {
+			info := sshkey.InspectKey(resolved)
+			info.Source = "custom"
+			view.Key = &info
 		}
 	}
 	return view
@@ -263,11 +317,33 @@ func (c *Console) SaveDevice(input model.DeviceInput) (model.DeviceView, error) 
 	if err != nil {
 		return model.DeviceView{}, err
 	}
-	if existed && c.idle != nil && (prev.Host != device.Host || prev.Port != device.Port || prev.SSHProfile != device.SSHProfile) {
-		c.idle.ResetDevice(device.ID)
+	if existed {
+		if c.idle != nil && (prev.Host != device.Host || prev.Port != device.Port || prev.SSHProfile != device.SSHProfile) {
+			c.idle.ResetDevice(device.ID)
+		}
+		if c.pool != nil && (prev.Host != device.Host || prev.Port != device.Port || prev.Username != device.Username || prev.KeyPath != device.KeyPath || prev.SSHProfile != device.SSHProfile || prev.HostKeyFingerprint != device.HostKeyFingerprint) {
+			c.pool.EvictDevice(device.ID)
+		}
 	}
-	keys, _ := c.keys()
-	return c.view(device, keys), nil
+	return c.viewSingle(device), nil
+}
+
+func (c *Console) saveImportedSSHHost(host model.SSHHost) (model.DeviceView, error) {
+	if err := openssh.ValidateProfile(host.Profile); err != nil {
+		return model.DeviceView{}, err
+	}
+	device, err := c.store.UpsertDevice(model.DeviceInput{
+		Name:       host.Profile.Alias,
+		Host:       host.Host,
+		Port:       host.Port,
+		Username:   host.Username,
+		SSHProfile: host.Profile,
+		Enabled:    true,
+	})
+	if err != nil {
+		return model.DeviceView{}, err
+	}
+	return c.viewSingle(device), nil
 }
 
 // DeleteDevice removes a device from the list. Nothing on the device is
@@ -279,6 +355,9 @@ func (c *Console) DeleteDevice(id string) error {
 	}
 	if err := c.store.RemoveDevice(id); err != nil {
 		return err
+	}
+	if c.pool != nil {
+		c.pool.EvictDevice(id)
 	}
 	c.store.AddActivity("device", id, device.Name, "已从列表移除设备（不修改远端机器）")
 	return nil
@@ -293,8 +372,10 @@ func (c *Console) SetDeviceEnabled(id string, enabled bool) (model.DeviceView, e
 	if !ok {
 		return model.DeviceView{}, errors.New("设备不存在")
 	}
-	keys, _ := c.keys()
-	return c.view(device, keys), nil
+	if !enabled && c.pool != nil {
+		c.pool.EvictDevice(id)
+	}
+	return c.viewSingle(device), nil
 }
 
 // ScanKeys re-reads the local keys.
@@ -331,21 +412,30 @@ func (c *Console) InstallKey(deviceID, keyPath, password string) (model.Connecti
 		c.store.AddActivity("key-error", device.ID, device.Name, "首次配置公钥失败："+remote.FriendlyError(err))
 		return model.ConnectionResult{}, wrapRemoteError(err)
 	}
+	if c.pool != nil {
+		c.pool.EvictDevice(device.ID)
+	}
 	updated, err := c.store.MarkVerified(device.ID, keyPath, result.Fingerprint)
 	if err != nil {
 		return model.ConnectionResult{}, err
 	}
-	keys, _ := c.keys()
 	return model.ConnectionResult{
 		OK:          true,
 		Message:     fmt.Sprintf("免密登录已配置，往返 %d ms", maxInt64(result.Latency.Milliseconds(), 1)),
 		Fingerprint: result.Fingerprint,
-		Device:      c.view(updated, keys),
+		Device:      c.viewSingle(updated),
 	}, nil
 }
 
 // VerifyDevice checks that key-based login to the device works.
 func (c *Console) VerifyDevice(deviceID string) (model.ConnectionResult, error) {
+	return c.VerifyDeviceWithKey(deviceID, "")
+}
+
+// VerifyDeviceWithKey checks that key-based login to the device works. When
+// explicitKeyPath is non-empty for a key-based device, only that single key is
+// tested (avoiding multi-key trial handshakes during password-backed onboarding).
+func (c *Console) VerifyDeviceWithKey(deviceID, explicitKeyPath string) (model.ConnectionResult, error) {
 	device, ok := c.store.Device(deviceID)
 	if !ok {
 		return model.ConnectionResult{}, errors.New("设备不存在")
@@ -357,6 +447,17 @@ func (c *Console) VerifyDevice(deviceID string) (model.ConnectionResult, error) 
 	keyPath := device.KeyPath
 	if device.SSHProfile.Alias != "" {
 		result, err = remote.VerifyProfile(ctx, device)
+	} else if trimmed := strings.TrimSpace(explicitKeyPath); trimmed != "" {
+		var resolved string
+		resolved, err = model.ValidateKeyPath(trimmed)
+		if err != nil {
+			err = remote.NewError("key", err.Error(), err)
+		} else if resolved == "" {
+			err = remote.NewError("key", "未发现可用 SSH 私钥，请选择密钥或创建新密钥", nil)
+		} else {
+			keyPath = resolved
+			result, err = remote.VerifyKeyConnection(ctx, device, resolved, "")
+		}
 	} else {
 		keys, scanErr := c.keys()
 		if scanErr != nil {
@@ -381,38 +482,30 @@ func (c *Console) VerifyDevice(deviceID string) (model.ConnectionResult, error) 
 				add(key.Path)
 			}
 		}
-		err = errors.New("未发现可用 SSH 私钥，请选择密钥或创建新密钥")
-		for _, path := range paths {
-			result, err = remote.VerifyKeyConnection(ctx, device, path, "")
-			if err == nil {
-				keyPath = path
-				break
-			}
-			if remote.ErrorKind(err) != "auth" && remote.ErrorKind(err) != "key" {
-				break
-			}
-		}
+		result, keyPath, err = remote.VerifyKeysConnection(ctx, device, paths, "")
 	}
 	if err != nil {
 		c.store.AddActivity("verify-error", device.ID, device.Name, "免密验证失败："+remote.FriendlyError(err))
 		return model.ConnectionResult{}, wrapRemoteError(err)
 	}
+	if c.pool != nil {
+		c.pool.EvictDevice(device.ID)
+	}
 	updated, err := c.store.MarkVerified(device.ID, keyPath, result.Fingerprint)
 	if err != nil {
 		return model.ConnectionResult{}, err
 	}
-	keys, _ := c.keys()
 	return model.ConnectionResult{
 		OK:          true,
 		Message:     fmt.Sprintf("免密登录正常，往返 %d ms", maxInt64(result.Latency.Milliseconds(), 1)),
 		Fingerprint: result.Fingerprint,
-		Device:      c.view(updated, keys),
+		Device:      c.viewSingle(updated),
 	}, nil
 }
 
 // DiscoverSSHHosts reads local profiles without trying remote logins.
 func (c *Console) DiscoverSSHHosts(path string) ([]model.SSHHost, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	hosts, err := openssh.Discover(ctx, path)
 	if err != nil {
@@ -429,15 +522,115 @@ func (c *Console) DiscoverSSHHosts(path string) ([]model.SSHHost, error) {
 	return hosts, nil
 }
 
+// SSHImportResult describes the outcome of importing one OpenSSH host entry.
+type SSHImportResult struct {
+	Alias    string `json:"alias"`
+	Host     string `json:"host"`
+	Skipped  bool   `json:"skipped,omitempty"`
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+	DeviceID string `json:"deviceId,omitempty"`
+}
+
+// ImportSSHHosts discovers OpenSSH hosts at configPath, imports selected (or
+// all new) aliases in a single batched config save, and optionally verifies
+// passwordless login concurrently.
+func (c *Console) ImportSSHHosts(ctx context.Context, configPath string, aliases []string, verify bool) ([]SSHImportResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	hosts, err := c.DiscoverSSHHosts(configPath)
+	if err != nil {
+		return nil, err
+	}
+	wanted := map[string]bool{}
+	for _, a := range aliases {
+		if t := strings.ToLower(strings.TrimSpace(a)); t != "" {
+			wanted[t] = true
+		}
+	}
+
+	c.BeginBatch()
+	defer func() { _ = c.EndBatch() }()
+
+	results := make([]SSHImportResult, 0, len(hosts))
+	verifyIndices := make([]int, 0, len(hosts))
+	for _, h := range hosts {
+		if len(wanted) > 0 && !wanted[strings.ToLower(h.Profile.Alias)] {
+			continue
+		}
+		if h.Existing {
+			results = append(results, SSHImportResult{Alias: h.Profile.Alias, Host: h.Host, Skipped: true, OK: true})
+			continue
+		}
+		if h.Error != "" {
+			results = append(results, SSHImportResult{Alias: h.Profile.Alias, Host: h.Host, Error: h.Error})
+			continue
+		}
+		view, err := c.saveImportedSSHHost(h)
+		if err != nil {
+			results = append(results, SSHImportResult{Alias: h.Profile.Alias, Host: h.Host, Error: err.Error()})
+			continue
+		}
+		idx := len(results)
+		results = append(results, SSHImportResult{
+			Alias:    h.Profile.Alias,
+			Host:     h.Host,
+			DeviceID: view.Device.ID,
+			OK:       !verify,
+		})
+		if verify {
+			verifyIndices = append(verifyIndices, idx)
+		}
+	}
+
+	if verify && len(verifyIndices) > 0 {
+		workers := c.effectiveConcurrency()
+		if workers > model.DefaultOpenSSHConcurrency {
+			workers = model.DefaultOpenSSHConcurrency
+		}
+		if workers > len(verifyIndices) {
+			workers = len(verifyIndices)
+		}
+		sem := make(chan struct{}, workers)
+		var wg sync.WaitGroup
+		for _, resIdx := range verifyIndices {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					results[idx].OK = false
+					results[idx].Error = ctx.Err().Error()
+					return
+				}
+				if _, vErr := c.VerifyDevice(results[idx].DeviceID); vErr != nil {
+					results[idx].OK = false
+					results[idx].Error = vErr.Error()
+					return
+				}
+				results[idx].OK = true
+			}(resIdx)
+		}
+		wg.Wait()
+	}
+
+	return results, nil
+}
+
 // ResetHostFingerprint forgets the recorded host key of a device.
 func (c *Console) ResetHostFingerprint(deviceID string) (model.DeviceView, error) {
 	device, err := c.store.ClearHostFingerprint(deviceID)
 	if err != nil {
 		return model.DeviceView{}, err
 	}
+	if c.pool != nil {
+		c.pool.EvictDevice(device.ID)
+	}
 	c.store.AddActivity("hostkey", device.ID, device.Name, "已清除旧主机密钥指纹，需要重新验证")
-	keys, _ := c.keys()
-	return c.view(device, keys), nil
+	return c.viewSingle(device), nil
 }
 
 // RefreshDevice probes one device and returns its new status.
@@ -449,8 +642,20 @@ func (c *Console) RefreshDevice(id string) (model.DeviceStatus, error) {
 	return c.refreshOne(device), nil
 }
 
-// RefreshAll probes every enabled device, four at a time, and returns
-// their statuses.
+func (c *Console) effectiveConcurrency() int {
+	n := c.store.Settings().MaxConcurrency
+	if n <= 0 {
+		n = model.DefaultMaxConcurrency
+	}
+	if n < model.MinMaxConcurrency {
+		n = model.MinMaxConcurrency
+	} else if n > model.MaxAllowedConcurrency {
+		n = model.MaxAllowedConcurrency
+	}
+	return n
+}
+
+// RefreshAll probes every enabled device concurrently and returns their statuses.
 func (c *Console) RefreshAll() ([]model.DeviceStatus, error) {
 	return c.RefreshAllContext(context.Background())
 }
@@ -458,6 +663,13 @@ func (c *Console) RefreshAll() ([]model.DeviceStatus, error) {
 // RefreshAllContext probes every enabled device concurrently while respecting
 // ctx cancellation.
 func (c *Console) RefreshAllContext(ctx context.Context) ([]model.DeviceStatus, error) {
+	return c.RefreshAllWithProgress(ctx, nil)
+}
+
+// RefreshAllWithProgress probes every enabled device concurrently using the
+// configured MaxConcurrency, deferring config/idle disk writes until the sweep
+// finishes, and invoking onProgress after each device completes.
+func (c *Console) RefreshAllWithProgress(ctx context.Context, onProgress func(done, total int, st model.DeviceStatus)) ([]model.DeviceStatus, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -470,8 +682,27 @@ func (c *Console) RefreshAllContext(ctx context.Context) ([]model.DeviceStatus, 
 	if len(devices) == 0 {
 		return []model.DeviceStatus{}, nil
 	}
+
+	c.store.BeginStatusBatch()
+	defer func() { _ = c.store.EndStatusBatch() }()
+	if c.idle != nil {
+		c.idle.BeginBatch()
+		defer func() { _ = c.idle.EndBatch() }()
+	}
+
+	workers := c.effectiveConcurrency()
+	if workers > len(devices) {
+		workers = len(devices)
+	}
+	sshWorkers := workers
+	if sshWorkers > model.DefaultOpenSSHConcurrency {
+		sshWorkers = model.DefaultOpenSSHConcurrency
+	}
+
 	out := make([]model.DeviceStatus, len(devices))
-	sem := make(chan struct{}, 4)
+	sem := make(chan struct{}, workers)
+	sshSem := make(chan struct{}, sshWorkers)
+	var completed atomic.Int64
 	var wg sync.WaitGroup
 	for i, device := range devices {
 		wg.Add(1)
@@ -483,7 +714,20 @@ func (c *Console) RefreshAllContext(ctx context.Context) ([]model.DeviceStatus, 
 			case <-ctx.Done():
 				return
 			}
-			out[index] = c.refreshOneContext(ctx, current)
+			if current.SSHProfile.Alias != "" {
+				select {
+				case sshSem <- struct{}{}:
+					defer func() { <-sshSem }()
+				case <-ctx.Done():
+					return
+				}
+			}
+			st := c.refreshOneContext(ctx, current)
+			out[index] = st
+			done := int(completed.Add(1))
+			if onProgress != nil {
+				onProgress(done, len(devices), st)
+			}
 		}(i, device)
 	}
 	wg.Wait()
@@ -497,7 +741,7 @@ func (c *Console) refreshOne(device model.Device) model.DeviceStatus {
 func (c *Console) refreshOneContext(parent context.Context, device model.Device) model.DeviceStatus {
 	ctx, cancel := context.WithTimeout(parent, 55*time.Second)
 	defer cancel()
-	status := probe.ProbeDevice(ctx, device)
+	status := probe.ProbeDeviceWithPool(ctx, device, c.pool)
 	npu.ApplyFleetKeywords(&status, c.store.Settings().MyKeywords)
 	npu.SortContainers(status.Containers)
 	if c.idle != nil {

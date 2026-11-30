@@ -168,6 +168,7 @@ export interface Settings {
   refreshSeconds: number;
   idleAfterMinutes?: number;
   idleRefreshSeconds?: number;
+  maxConcurrency?: number;
   port?: number;
   myKeywords: string;
   theme: 'auto' | 'light' | 'dark' | string;
@@ -231,6 +232,8 @@ export interface HealthStatus {
   startedAt: string;
   configPath?: string;
   refreshing: boolean;
+  refreshDone?: number;
+  refreshTotal?: number;
   lastRefreshAt?: string;
   pollingMode?: 'active' | 'idle' | 'paused' | string;
   effectiveRefreshSeconds?: number;
