@@ -66,7 +66,7 @@ On failure (non-zero exit code):
 - `npudash settings set [--port 47821] [--refresh-seconds 30] [--my-keywords "alice,bob"] [--theme auto|light|dark] [--default-key <path>] [--json]`
 - `npudash activity [--limit 50] [--json]`
 - `npudash skill install [--target agents|claude|codex|cursor|antigravity|project] [--dir <path>] [--force] [--json]`
-- `npudash skill status [--target ...] [--dir <path>] [--json]`
+- `npudash skill status [--target ...] [--dir <path>] [--all] [--json]`
 - `npudash skill uninstall [--target ...] [--dir <path>] [--force] [--json]`
 - `npudash skill show`
 

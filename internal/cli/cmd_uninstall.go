@@ -4,10 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -59,23 +56,11 @@ func (a *App) cmdUninstall() *cobra.Command {
 
 			// 4. Remove binary and empty install dir (handling Windows self-delete).
 			cleanupOldBinary(binPath)
-			binRemoved := false
-			deferredDelete := false
-			if _, statErr := os.Stat(binPath); statErr == nil {
-				curExe, _ := os.Executable()
-				if resolved, rErr := filepath.EvalSymlinks(curExe); rErr == nil {
-					curExe = resolved
-				}
-				if runtime.GOOS == "windows" && sameExecutablePath(curExe, binPath) {
-					scheduleWindowsSelfDelete(binPath, binDir, filepath.Dir(binDir))
-					binRemoved = true
-					deferredDelete = true
-				} else if rmErr := os.Remove(binPath); rmErr == nil {
-					binRemoved = true
-					_ = os.Remove(binDir)
-					_ = os.Remove(filepath.Dir(binDir))
-				}
+			curExe, _ := os.Executable()
+			if resolved, rErr := filepath.EvalSymlinks(curExe); rErr == nil {
+				curExe = resolved
 			}
+			binRemoved, deferredDelete := removeInstalledBinary(curExe, binPath)
 
 			// 5. Optionally purge config/state dir.
 			configPurged := false
@@ -114,14 +99,4 @@ func (a *App) cmdUninstall() *cobra.Command {
 	cmd.Flags().BoolVar(&purgeConfig, "purge-config", false, "同时删除配置、空闲历史和草稿目录")
 	cmd.Flags().BoolVar(&project, "project", false, "同时卸载当前目录下的 ./.agents/skills/npudash")
 	return cmd
-}
-
-func scheduleWindowsSelfDelete(binPath, binDir, rootDir string) {
-	q := func(p string) string {
-		return `"` + strings.ReplaceAll(p, `"`, "") + `"`
-	}
-	script := fmt.Sprintf("ping -n 2 127.0.0.1 >nul & del /f /q %s >nul 2>&1 & rmdir %s >nul 2>&1 & rmdir %s >nul 2>&1",
-		q(binPath), q(binDir), q(rootDir))
-	cmd := exec.Command("cmd.exe", "/c", script)
-	_ = cmd.Start()
 }

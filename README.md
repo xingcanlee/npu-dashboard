@@ -50,15 +50,15 @@
 # 1. Node / pnpm（推荐）
 pnpm dlx github:xingcanlee/npu-dashboard install --yes
 
-# 2. npx
-npx --yes github:xingcanlee/npu-dashboard install --yes
+# 2. npx（新版 npm 默认禁用 git 来源，需显式加 --allow-git=all）
+npx --yes --allow-git=all github:xingcanlee/npu-dashboard install --yes
 
-# 3. Windows PowerShell
+# 3. Windows PowerShell（默认静默 --yes，可通过 $env:NPUDASH_INSTALL_ARGS='--start' 传参）
 irm https://raw.githubusercontent.com/xingcanlee/npu-dashboard/main/scripts/install.ps1 | iex
 ```
 
 ```bash
-# 4. Linux / macOS
+# 4. Linux / macOS（默认静默 --yes，可通过 NPUDASH_INSTALL_ARGS='--start' 传参）
 curl -fsSL https://raw.githubusercontent.com/xingcanlee/npu-dashboard/main/scripts/install.sh | sh
 ```
 
@@ -93,7 +93,7 @@ npudash uninstall --purge-config    # 连同配置、历史记录与草稿一并
 
 ```powershell
 npudash skill install --target <agents|antigravity|claude|codex|cursor|project>
-npudash skill status --json
+npudash skill status --all --json
 ```
 
 **典型 Agent 调用方式与示例：**

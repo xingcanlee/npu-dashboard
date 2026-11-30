@@ -15,6 +15,28 @@ try {
     $headers = @{ 'User-Agent' = 'npudash-installer' }
     if ($env:GITHUB_TOKEN) { $headers['Authorization'] = "Bearer $($env:GITHUB_TOKEN)" }
     Invoke-WebRequest -Uri "$base/$asset" -OutFile $zipPath -Headers $headers -UseBasicParsing
+
+    if ($env:NPUDASH_SKIP_CHECKSUM -ne '1') {
+        $checksumPath = Join-Path $tmp 'checksums.txt'
+        Invoke-WebRequest -Uri "$base/checksums.txt" -OutFile $checksumPath -Headers $headers -UseBasicParsing
+        $expected = $null
+        foreach ($line in (Get-Content -LiteralPath $checksumPath -Encoding UTF8)) {
+            if ($line.Trim() -match '^([a-fA-F0-9]{64})\s+\*?(.+)$') {
+                if ([System.IO.Path]::GetFileName($Matches[2].Trim()) -eq $asset) {
+                    $expected = $Matches[1].ToLowerInvariant()
+                    break
+                }
+            }
+        }
+        if (-not $expected) {
+            throw "SHA-256 checksum entry for $asset not found in checksums.txt"
+        }
+        $actual = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -ne $expected) {
+            throw "SHA-256 checksum mismatch for ${asset}: expected $expected, got $actual"
+        }
+    }
+
     Expand-Archive -LiteralPath $zipPath -DestinationPath $tmp -Force
 
     $dest = Join-Path $binDir 'npudash.exe'
@@ -41,11 +63,18 @@ try {
 
     Copy-Item -LiteralPath (Join-Path $tmp 'npudash.exe') -Destination $dest -Force
     Remove-Item -LiteralPath $oldDest -Force -ErrorAction SilentlyContinue
-    if ($wasRunning -and ($args -notcontains '--start')) {
-        & $dest install --start @args
+
+    $installArgs = if ($args.Count -gt 0) {
+        @($args)
+    } elseif (-not [string]::IsNullOrWhiteSpace($env:NPUDASH_INSTALL_ARGS)) {
+        @($env:NPUDASH_INSTALL_ARGS.Trim() -split '\s+')
     } else {
-        & $dest install @args
+        @('--yes')
     }
+    if ($wasRunning -and ($installArgs -notcontains '--start')) {
+        $installArgs += '--start'
+    }
+    & $dest install @installArgs
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
 }

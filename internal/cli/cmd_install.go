@@ -27,20 +27,21 @@ func (a *App) cmdInstall() *cobra.Command {
 		Short: "一站式安装 npudash 命令（自动加入 PATH）与 Agent Skill",
 		RunE: func(c *cobra.Command, _ []string) error {
 			var binPath string
-			var inPath, pathUpdated bool
+			var inCurrentPath, userPathConfigured, pathUpdated bool
 			if !skipBin {
 				installedPath, okPath, err := ensureSelfInstalled()
 				if err != nil {
 					return newCLIError("install", err.Error(), "可尝试加 --skip-bin 仅安装 Skill", err)
 				}
 				binPath = installedPath
-				inPath = okPath
+				inCurrentPath = okPath
+				userPathConfigured = okPath
 				if !noPath {
 					if updated, pErr := ensureDirInUserPath(filepath.Dir(binPath)); pErr != nil {
 						fmt.Fprintf(a.Stderr, "警告: 自动写入用户环境变量 PATH 失败: %v\n", pErr)
 					} else {
 						pathUpdated = updated
-						inPath = true
+						userPathConfigured = true
 					}
 				}
 			}
@@ -100,17 +101,23 @@ func (a *App) cmdInstall() *cobra.Command {
 			}
 
 			return a.emitSuccess(map[string]any{
-				"binPath":     binPath,
-				"inPath":      inPath,
-				"pathUpdated": pathUpdated,
-				"skills":      installedSkills,
-				"daemon":      daemonState,
+				"binPath":       binPath,
+				"inPath":        userPathConfigured,
+				"inCurrentPath": inCurrentPath,
+				"pathUpdated":   pathUpdated,
+				"skills":        installedSkills,
+				"daemon":        daemonState,
 			}, func(w io.Writer) {
 				if binPath != "" {
 					fmt.Fprintf(w, "已安装命令: %s\n", binPath)
 					if pathUpdated {
 						fmt.Fprintf(w, "已自动将 %s 添加到用户环境变量 PATH（新开终端即可直接运行 npudash）\n", filepath.Dir(binPath))
-					} else if !inPath {
+						if runtime.GOOS == "windows" && !inCurrentPath {
+							fmt.Fprintln(w, `当前 PowerShell 如需立即生效，可执行: $env:Path = [Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [Environment]::GetEnvironmentVariable("Path","User")`)
+						}
+					} else if !inCurrentPath && userPathConfigured {
+						fmt.Fprintf(w, "用户环境变量 PATH 已包含 %s（当前终端如尚未生效，请新开终端或刷新 PATH）\n", filepath.Dir(binPath))
+					} else if !userPathConfigured {
 						fmt.Fprintf(w, "提示: 请将 %s 加入 PATH 环境变量，以便直接运行 npudash。\n", filepath.Dir(binPath))
 					}
 				}

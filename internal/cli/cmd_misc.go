@@ -198,10 +198,29 @@ func (a *App) cmdSkill() *cobra.Command {
 	installCmd.Flags().BoolVar(&force, "force", false, "强制覆盖已存在或修改过的 skill 文件")
 
 	var stTarget, stDir string
+	var stAll bool
 	statusCmd := &cobra.Command{
 		Use:   "status",
 		Short: "检查 Agent Skill 安装状态",
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if stAll {
+				statuses := make([]skillinstall.Status, 0, len(skillinstall.KnownProviders))
+				for _, target := range skillinstall.KnownProviders {
+					statuses = append(statuses, skillinstall.Inspect(skillinstall.Options{Target: target}))
+				}
+				return a.emitSuccess(map[string]any{
+					"version": model.AppVersion,
+					"targets": statuses,
+				}, func(w io.Writer) {
+					tw := newTable(w)
+					fmt.Fprintln(tw, "TARGET\tINSTALLED\tUP_TO_DATE\tMODIFIED\tVERSION\tPATH")
+					for _, st := range statuses {
+						fmt.Fprintf(tw, "%s\t%v\t%v\t%v\t%s\t%s\n",
+							st.Target, st.Installed, st.UpToDate, st.Modified, orDash(st.Version), st.Path)
+					}
+					_ = tw.Flush()
+				})
+			}
 			st := skillinstall.Inspect(skillinstall.Options{Target: stTarget, Dir: stDir})
 			return a.emitSuccess(st, func(w io.Writer) {
 				fmt.Fprintf(w, "目标=%s | 路径=%s | 已安装=%v | 最新=%v | 本地修改=%v\n",
@@ -211,6 +230,7 @@ func (a *App) cmdSkill() *cobra.Command {
 	}
 	statusCmd.Flags().StringVar(&stTarget, "target", "agents", "检查目标 (agents|claude|codex|cursor|antigravity|project)")
 	statusCmd.Flags().StringVar(&stDir, "dir", "", "自定义目录")
+	statusCmd.Flags().BoolVar(&stAll, "all", false, "检查全部支持客户端的 Skill 安装状态")
 
 	var unTarget, unDir string
 	var unForce bool

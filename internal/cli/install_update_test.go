@@ -36,8 +36,30 @@ func TestInstallCommandAndPortSettings(t *testing.T) {
 	if !strings.Contains(out, `"target": "agents"`) || !strings.Contains(out, `"target": "claude"`) {
 		t.Fatalf("expected agents and claude skill installs, got: %s", out)
 	}
+	if !strings.Contains(out, `"inCurrentPath"`) {
+		t.Fatalf("expected inCurrentPath in install output, got: %s", out)
+	}
 	if _, err := os.Stat(filepath.Join(home, ".claude", "skills", "npudash", "SKILL.md")); err != nil {
 		t.Fatalf("claude skill not installed: %v", err)
+	}
+
+	// Verify skill status --all returns all known targets.
+	allOut, _, err := runCLI(t, cfgPath, "skill", "status", "--all", "--json")
+	if err != nil {
+		t.Fatalf("skill status --all failed: %v out=%s", err, allOut)
+	}
+	var allResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Version string `json:"version"`
+			Targets []struct {
+				Target    string `json:"target"`
+				Installed bool   `json:"installed"`
+			} `json:"targets"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(allOut), &allResp); err != nil || !allResp.OK || len(allResp.Data.Targets) < 5 {
+		t.Fatalf("unexpected skill status --all response: %s", allOut)
 	}
 
 	// Verify skill sync CLI works cleanly.
