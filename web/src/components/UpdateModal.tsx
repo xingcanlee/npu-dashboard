@@ -199,7 +199,7 @@ export function UpdateModal({
   onIgnore: (version: string) => void;
 }) {
   const rel = status?.release;
-  const current = status?.currentVersion || rel?.currentVersion || '2.2.0';
+  const current = status?.currentVersion || rel?.currentVersion || '2.2.1';
   const latest = rel?.latestVersion;
   const updateAvail = Boolean(rel?.updateAvailable);
   const busy =

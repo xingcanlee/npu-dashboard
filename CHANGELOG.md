@@ -2,6 +2,13 @@
 
 All notable changes to **NPUDash (`npudash`)** will be documented in this file.
 
+## [v2.2.1] - 2026-12-08
+
+### 系统 `known_hosts` 自动同步与 Agent Skill 优化
+- **验证成功后自动同步系统 `~/.ssh/known_hosts`**：执行 `npudash auth setup`、`auth verify`、`draft apply` 或 `device add --verify` 时，自动将握手核验通过的主机公钥按 OpenSSH 标准格式（支持默认 22 端口、`[host]:port` 非默认端口及同主机多算法共存，写入无 BOM UTF-8、线程安全且并发可重入）同步至 `~/.ssh/known_hosts`，让本机或 Agent 直接调用 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes` 即可免交互登录；支持识别 `|1|...` 哈希条目，并在同主机同算法出现不同公钥冲突时拒绝静默覆盖、记入审计日志。
+- **重置指纹时同步清理系统记录**：执行 `npudash auth reset-hostkey <device> --yes` 时，除清除 NPUDash 本地指纹外同步移除 `~/.ssh/known_hosts` 中对应主机记录（兼容逗号分隔多主机行与哈希条目）。
+- **完善 Agent Skill 工具选择与 OpenSSH 指引**：更新 `SKILL.md` 与 `references/commands.md`，明确设备状态查看用 `npudash show <device> --json`、免密与信任同步用 `npudash auth verify <device> --json`、仅在执行自定义远端命令时调用原生 `ssh`（直接启用严格主机校验，无需繁琐的临时 `known_hosts` 脚手架）。
+
 ## [v2.2.0] - 2026-11-30
 
 ### 新增更新代理配置与 Windows 系统代理支持

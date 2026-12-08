@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/pem"
 	"errors"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -265,5 +267,190 @@ func TestImportedProfileUsesExistingSystemSSHLogin(t *testing.T) {
 	}
 	if _, err := remote.VerifyProfile(context.Background(), device); err == nil {
 		t.Fatal("imported profile accepted an untrusted host key")
+	}
+}
+
+func localMultiKeySSH(t *testing.T, accepted ssh.PublicKey) string {
+	t.Helper()
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaSigner, err := ssh.NewSignerFromKey(rsaPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edSigner, err := ssh.NewSignerFromKey(edPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &ssh.ServerConfig{PublicKeyCallback: func(_ ssh.ConnMetadata, pub ssh.PublicKey) (*ssh.Permissions, error) {
+		if string(pub.Marshal()) == string(accepted.Marshal()) {
+			return nil, nil
+		}
+		return nil, errors.New("wrong key")
+	}}
+	server.AddHostKey(rsaSigner)
+	server.AddHostKey(edSigner)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			raw, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				conn, chans, reqs, err := ssh.NewServerConn(raw, server)
+				if err != nil {
+					raw.Close()
+					return
+				}
+				defer conn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						ch.Reject(ssh.UnknownChannelType, "session only")
+						continue
+					}
+					channel, requests, err := ch.Accept()
+					if err != nil {
+						return
+					}
+					for request := range requests {
+						if request.Type != "exec" {
+							request.Reply(false, nil)
+							continue
+						}
+						var payload struct{ Command string }
+						if ssh.Unmarshal(request.Payload, &payload) != nil {
+							channel.Close()
+							break
+						}
+						request.Reply(true, nil)
+						if payload.Command == "printf 'NPU_CONSOLE_AUTH_OK\\n'" {
+							channel.Write([]byte("NPU_CONSOLE_AUTH_OK\n"))
+						}
+						channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+						channel.Close()
+						break
+					}
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+func TestVerifySyncsSystemKnownHostsAndResetRemovesIt(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	sshDir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(sshDir, "id_ed25519")
+	accepted := writeKey(t, keyPath)
+	address := localMultiKeySSH(t, accepted.PublicKey())
+	host, portText, _ := net.SplitHostPort(address)
+	port, _ := strconv.Atoi(portText)
+
+	store, err := config.NewStore(filepath.Join(home, "app.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(store)
+	view, err := c.SaveDevice(model.DeviceInput{
+		Name:     "sync-host",
+		Host:     host,
+		Port:     port,
+		Username: "ops",
+		KeyPath:  keyPath,
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.VerifyDevice(view.Device.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	knownPath := filepath.Join(sshDir, "known_hosts")
+	raw, err := os.ReadFile(knownPath)
+	if err != nil {
+		t.Fatalf("expected %s to be created: %v", knownPath, err)
+	}
+	if !strings.Contains(string(raw), knownhosts.Normalize(address)) {
+		t.Fatalf("known_hosts missing %s:\n%s", knownhosts.Normalize(address), string(raw))
+	}
+
+	if sshBin, err := exec.LookPath("ssh"); err == nil {
+		runDirectSSH := func() ([]byte, error) {
+			args := []string{
+				"-T", "-n",
+				"-o", "BatchMode=yes",
+				"-o", "StrictHostKeyChecking=yes",
+				"-o", "GlobalKnownHostsFile=none",
+				"-o", "IdentitiesOnly=yes",
+				"-i", keyPath,
+				"-p", portText,
+			}
+			// Windows OpenSSH resolves ~/.ssh/known_hosts via the OS user profile API
+			// rather than USERPROFILE/HOME, so point it at the test known_hosts file on Windows.
+			if runtime.GOOS == "windows" {
+				cfgPath := filepath.Join(home, "ssh_config")
+				cfgBody := "UserKnownHostsFile \"" + filepath.ToSlash(knownPath) + "\"\n"
+				if wErr := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); wErr != nil {
+					t.Fatal(wErr)
+				}
+				args = append([]string{"-F", cfgPath}, args...)
+			}
+			args = append(args, "ops@"+host, "printf 'NPU_CONSOLE_AUTH_OK\\n'")
+			return exec.Command(sshBin, args...).CombinedOutput()
+		}
+
+		out, err := runDirectSSH()
+		if err != nil {
+			t.Fatalf("direct ssh with synced known_hosts failed: %v\nout=%s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "NPU_CONSOLE_AUTH_OK" {
+			t.Fatalf("unexpected ssh output: %q", string(out))
+		}
+
+		if _, err := c.ResetHostFingerprint(view.Device.ID); err != nil {
+			t.Fatal(err)
+		}
+		after, err := os.ReadFile(knownPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(after), knownhosts.Normalize(address)) {
+			t.Fatalf("expected ResetHostFingerprint to remove %s from known_hosts:\n%s", knownhosts.Normalize(address), string(after))
+		}
+		if out, err := runDirectSSH(); err == nil {
+			t.Fatalf("expected ssh to fail after ResetHostFingerprint, got out=%q", string(out))
+		}
+		return
+	}
+
+	if _, err := c.ResetHostFingerprint(view.Device.ID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(knownPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(after), knownhosts.Normalize(address)) {
+		t.Fatalf("expected ResetHostFingerprint to remove %s from known_hosts:\n%s", knownhosts.Normalize(address), string(after))
 	}
 }

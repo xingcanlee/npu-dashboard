@@ -16,9 +16,10 @@ import (
 )
 
 // KeyVerifyResult is what a successful key verification learned: the host
-// key fingerprint to record, and how long the round trip took.
+// key fingerprint (and public key) to record, and how long the round trip took.
 type KeyVerifyResult struct {
 	Fingerprint string
+	HostKey     ssh.PublicKey
 	Latency     time.Duration
 }
 
@@ -60,7 +61,7 @@ func VerifyKeyConnection(ctx context.Context, device model.Device, keyPath, expe
 		return KeyVerifyResult{}, err
 	}
 	start := time.Now()
-	client, fingerprint, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, expectedFingerprint, 8*time.Second)
+	client, hostKey, fingerprint, err := dialSSHWithHostKey(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signer)}, expectedFingerprint, 8*time.Second)
 	if err != nil {
 		return KeyVerifyResult{}, err
 	}
@@ -75,7 +76,7 @@ func VerifyKeyConnection(ctx context.Context, device model.Device, keyPath, expe
 	if strings.TrimSpace(stdout) != "NPU_CONSOLE_AUTH_OK" {
 		return KeyVerifyResult{}, NewError("remote", "已连接，但未收到登录验证结果", nil)
 	}
-	return KeyVerifyResult{Fingerprint: fingerprint, Latency: time.Since(start)}, nil
+	return KeyVerifyResult{Fingerprint: fingerprint, HostKey: hostKey, Latency: time.Since(start)}, nil
 }
 
 type trackingSigner struct {
@@ -163,7 +164,7 @@ func VerifyKeysConnection(ctx context.Context, device model.Device, keyPaths []s
 		}
 
 		attemptStart := time.Now()
-		client, fingerprint, err := DialSSH(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signers...)}, expectedFingerprint, 8*time.Second)
+		client, hostKey, fingerprint, err := dialSSHWithHostKey(ctx, device, []ssh.AuthMethod{ssh.PublicKeys(signers...)}, expectedFingerprint, 8*time.Second)
 		if err != nil {
 			lastErr = err
 			kind := ErrorKind(err)
@@ -189,7 +190,7 @@ func VerifyKeysConnection(ctx context.Context, device model.Device, keyPaths []s
 		if picked == "" {
 			picked = batch[0].path
 		}
-		return KeyVerifyResult{Fingerprint: fingerprint, Latency: time.Since(attemptStart)}, picked, nil
+		return KeyVerifyResult{Fingerprint: fingerprint, HostKey: hostKey, Latency: time.Since(attemptStart)}, picked, nil
 	}
 
 	if lastErr != nil {
@@ -213,7 +214,7 @@ func InstallKeyWithPassword(ctx context.Context, device model.Device, keyPath, p
 	if strings.TrimSpace(key.PublicKey) == "" {
 		return KeyVerifyResult{}, NewError("key", "无法读取公钥", nil)
 	}
-	client, fingerprint, err := DialSSH(ctx, device, PasswordAuth(password), "", 15*time.Second)
+	client, hostKey, fingerprint, err := dialSSHWithHostKey(ctx, device, PasswordAuth(password), "", 15*time.Second)
 	if err != nil {
 		return KeyVerifyResult{}, err
 	}
@@ -236,6 +237,9 @@ func InstallKeyWithPassword(ctx context.Context, device model.Device, keyPath, p
 	}
 	if verified.Fingerprint == "" {
 		verified.Fingerprint = fingerprint
+	}
+	if verified.HostKey == nil {
+		verified.HostKey = hostKey
 	}
 	return verified, nil
 }

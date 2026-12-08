@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"npu-dashboard/internal/config"
 	"npu-dashboard/internal/idle"
 	"npu-dashboard/internal/model"
@@ -419,6 +421,7 @@ func (c *Console) InstallKey(deviceID, keyPath, password string) (model.Connecti
 	if err != nil {
 		return model.ConnectionResult{}, err
 	}
+	c.syncKnownHost(updated, result.HostKey)
 	return model.ConnectionResult{
 		OK:          true,
 		Message:     fmt.Sprintf("免密登录已配置，往返 %d ms", maxInt64(result.Latency.Milliseconds(), 1)),
@@ -495,12 +498,22 @@ func (c *Console) VerifyDeviceWithKey(deviceID, explicitKeyPath string) (model.C
 	if err != nil {
 		return model.ConnectionResult{}, err
 	}
+	c.syncKnownHost(updated, result.HostKey)
 	return model.ConnectionResult{
 		OK:          true,
 		Message:     fmt.Sprintf("免密登录正常，往返 %d ms", maxInt64(result.Latency.Milliseconds(), 1)),
 		Fingerprint: result.Fingerprint,
 		Device:      c.viewSingle(updated),
 	}, nil
+}
+
+func (c *Console) syncKnownHost(device model.Device, hostKey ssh.PublicKey) {
+	if hostKey == nil || device.SSHProfile.Alias != "" || strings.TrimSpace(device.Host) == "" {
+		return
+	}
+	if err := openssh.EnsureKnownHost(device.Host, device.Port, hostKey); err != nil {
+		c.store.AddActivity("hostkey", device.ID, device.Name, "未能同步系统 known_hosts："+err.Error())
+	}
 }
 
 // DiscoverSSHHosts reads local profiles without trying remote logins.
@@ -628,6 +641,11 @@ func (c *Console) ResetHostFingerprint(deviceID string) (model.DeviceView, error
 	}
 	if c.pool != nil {
 		c.pool.EvictDevice(device.ID)
+	}
+	if device.SSHProfile.Alias == "" && strings.TrimSpace(device.Host) != "" {
+		if rmErr := openssh.RemoveKnownHost(device.Host, device.Port); rmErr != nil {
+			c.store.AddActivity("hostkey", device.ID, device.Name, "未能清理系统 known_hosts："+rmErr.Error())
+		}
 	}
 	c.store.AddActivity("hostkey", device.ID, device.Name, "已清除旧主机密钥指纹，需要重新验证")
 	return c.viewSingle(device), nil

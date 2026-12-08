@@ -75,3 +75,50 @@ On failure (non-zero exit code):
 - `key`: Local private key missing, unreadable, or passphrase-protected. Check `npudash key ls --json` or generate a passphrase-less key with `npudash key create`.
 - `hostkey`: Remote host key changed vs stored fingerprint. **Do not auto-reset.** Confirm with user first, then run `npudash auth reset-hostkey <device> --yes`.
 - `network` / `timeout`: TCP/SSH unreachable. Check host IP, port, VPN, or firewall.
+
+## Native OpenSSH Usage (PowerShell Example)
+
+`npudash auth verify`, `npudash auth setup`, and `npudash draft apply` automatically sync each verified host key into `~/.ssh/known_hosts`. When running custom remote commands with native `ssh`, read connection metadata from `npudash show <device> --json` and connect directly with `StrictHostKeyChecking=yes`:
+
+```powershell
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$device = '199.203.1.4'
+$remoteCmd = 'hostname'
+
+$show = npudash show $device --json | ConvertFrom-Json
+if (-not $show.ok) {
+    throw "npudash show failed: $($show.error.message)"
+}
+
+$dev = $show.data.device
+$hostAddr = [string]$dev.host
+$port = if ($dev.PSObject.Properties['port'] -and $dev.port) { [int]$dev.port } else { 22 }
+$user = [string]$dev.username
+$keyPath = ''
+if ($dev.PSObject.Properties['key_path'] -and $dev.key_path) {
+    $keyPath = [string]$dev.key_path
+} elseif ($show.data.PSObject.Properties['key'] -and $show.data.key -and $show.data.key.PSObject.Properties['path'] -and $show.data.key.path) {
+    $keyPath = [string]$show.data.key.path
+}
+
+# If the device has not been verified recently (or ~/.ssh/known_hosts lacks it), sync first:
+if (-not ($dev.PSObject.Properties['host_key_fingerprint'] -and $dev.host_key_fingerprint)) {
+    $verify = npudash auth verify $device --json | ConvertFrom-Json
+    if (-not $verify.ok) { throw "npudash auth verify failed: $($verify.error.message)" }
+}
+
+$sshArgs = @('-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-p', "$port")
+if (-not [string]::IsNullOrWhiteSpace($keyPath)) {
+    $sshArgs += @('-o', 'IdentitiesOnly=yes', '-i', $keyPath)
+}
+$sshArgs += @("${user}@${hostAddr}", $remoteCmd)
+
+& ssh @sshArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "ssh exited with code $LASTEXITCODE"
+}
+```
+
+If `ssh` still reports `No ... host key is known` (for example, the device was verified on an older version of `npudash`), run `npudash auth verify <device> --json` once to populate `~/.ssh/known_hosts` and retry.

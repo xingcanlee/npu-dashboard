@@ -58,6 +58,11 @@ func PasswordAuth(password string) []ssh.AuthMethod {
 // the fingerprint expected: the one recorded, unless a specific one is
 // given. It returns the client and the fingerprint the host presented.
 func DialSSH(ctx context.Context, device model.Device, auth []ssh.AuthMethod, expectedFingerprint string, timeout time.Duration) (*ssh.Client, string, error) {
+	client, _, fingerprint, err := dialSSHWithHostKey(ctx, device, auth, expectedFingerprint, timeout)
+	return client, fingerprint, err
+}
+
+func dialSSHWithHostKey(ctx context.Context, device model.Device, auth []ssh.AuthMethod, expectedFingerprint string, timeout time.Duration) (*ssh.Client, ssh.PublicKey, string, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
@@ -68,7 +73,7 @@ func DialSSH(ctx context.Context, device model.Device, auth []ssh.AuthMethod, ex
 	dialer := net.Dialer{Timeout: timeout, KeepAlive: 20 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
-		return nil, "", classifySSHError(err)
+		return nil, nil, "", classifySSHError(err)
 	}
 	deadline := time.Now().Add(timeout)
 	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Before(deadline) {
@@ -78,11 +83,13 @@ func DialSSH(ctx context.Context, device model.Device, auth []ssh.AuthMethod, ex
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
 	captured := ""
+	var capturedKey ssh.PublicKey
 	config := &ssh.ClientConfig{
 		User:    device.Username,
 		Auth:    auth,
 		Timeout: timeout,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			capturedKey = key
 			captured = ssh.FingerprintSHA256(key)
 			if expectedFingerprint != "" && captured != expectedFingerprint {
 				return fmt.Errorf("%w：首次记录 %s，本次 %s", ErrHostKeyMismatch, expectedFingerprint, captured)
@@ -93,10 +100,10 @@ func DialSSH(ctx context.Context, device model.Device, auth []ssh.AuthMethod, ex
 	clientConn, chans, reqs, err := ssh.NewClientConn(conn, address, config)
 	if err != nil {
 		_ = conn.Close()
-		return nil, captured, classifySSHError(err)
+		return nil, nil, captured, classifySSHError(err)
 	}
 	_ = conn.SetDeadline(time.Time{})
-	return ssh.NewClient(clientConn, chans, reqs), captured, nil
+	return ssh.NewClient(clientConn, chans, reqs), capturedKey, captured, nil
 }
 
 func classifySSHError(err error) error {

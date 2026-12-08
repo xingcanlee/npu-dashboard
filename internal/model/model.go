@@ -7,7 +7,7 @@ package model
 // and Web UI. AppVersion can be overridden at link time via -ldflags -X.
 const AppName = "NPUDash"
 
-var AppVersion = "2.2.0"
+var AppVersion = "2.2.1"
 
 const (
 	DefaultRefreshSeconds     = 30

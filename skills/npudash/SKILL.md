@@ -4,7 +4,7 @@ description: Inspect Ascend NPU clusters, find free or longest-idle NPU cards, d
 license: MIT
 metadata:
   author: npu-dashboard
-  version: "2.2.0"
+  version: "2.2.1"
 ---
 
 # NPUDash (`npudash`)
@@ -14,9 +14,13 @@ Use `npudash` with `--json` for deterministic machine-readable output. The backg
 ## Core Conventions
 
 1. **Always pass `--json`** when parsing results, and check `"ok": true` before reading `"data"`.
-2. **Use cached state first**: run `npudash ls --json`, `npudash free --json`, or `npudash idle --json`. Only pass `--refresh` (or run `npudash refresh`) when the user asks for real-time numbers or cache timestamps look stale.
-3. **Open Web UI when requested**: run `npudash open` (or `npudash open --page batch|idle|overview|settings`) to launch the local browser console.
-4. **Never prompt for plaintext passwords in chat** and **never read credential files or draft JSON files**.
+2. **Choose the right tool first**:
+   - Inspect device status (chips, HBM, processes, containers, disks): use `npudash show <device> --json` (and `npudash ls --json` / `free --json` / `idle --json` for cluster queries).
+   - Verify passwordless SSH login & record host key fingerprint: use `npudash auth verify <device> --json`.
+   - Use native OpenSSH (`ssh`) **only** when the task requires running custom remote commands that `npudash` does not directly provide.
+3. **Use cached state first**: run `npudash ls --json`, `npudash free --json`, or `npudash idle --json`. Only pass `--refresh` (or run `npudash refresh`) when the user asks for real-time numbers or cache timestamps look stale.
+4. **Open Web UI when requested**: run `npudash open` (or `npudash open --page batch|idle|overview|settings`) to launch the local browser console.
+5. **Never prompt for plaintext passwords in chat** and **never read credential files or draft JSON files**.
 
 ---
 
@@ -72,6 +76,17 @@ Use `npudash` with `--json` for deterministic machine-readable output. The backg
   ```
 - If verification fails with `errorKind: "auth"` or `"key"` and the user wants to set up one machine interactively, guide the user to run `npudash auth setup <name-or-id>` in their terminal (hidden TTY prompt) or open the Web UI (`npudash open --page overview`).
 
+### 5. Running Custom Remote Commands via Native OpenSSH
+
+When a task requires custom remote commands beyond `npudash show` / `npudash auth verify`:
+
+1. **Read connection metadata**: Run `npudash show <device> --json`, check `"ok": true`, and read `data.device.host`, `data.device.port`, `data.device.username`, and optional `data.device.key_path` (or `data.key.path`).
+2. **Use `~/.ssh/known_hosts` synced by NPUDash**: `npudash auth verify`, `npudash auth setup`, and `npudash draft apply` automatically sync the verified host public key into `~/.ssh/known_hosts`, so you can run `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes` directly.
+3. **Sync once if missing**: If `ssh` reports that the host key is not yet in `known_hosts`, run `npudash auth verify <device> --json` first to verify and sync `~/.ssh/known_hosts`, then retry `ssh`.
+4. **Stop on host key mismatch**: If a host key mismatch occurs, never disable host key checking or auto-reset; confirm with the user and run `npudash auth reset-hostkey <device> --yes` (which clears both NPUDash and `~/.ssh/known_hosts`), then re-verify.
+
+See [references/commands.md](references/commands.md) for a concise PowerShell example.
+
 ---
 
 ## Hard Security Guardrails
@@ -79,5 +94,6 @@ Use `npudash` with `--json` for deterministic machine-readable output. The backg
 1. **NEVER read credential files or draft storage**: Do NOT call file-reading or search tools on `<configDir>/drafts/*.json`. Pass only draft IDs to `npudash`.
 2. **NEVER ask for plaintext SSH passwords in chat**, and never pass passwords on a command line.
 3. **NEVER reset SSH host key fingerprints automatically**: If `errorKind` is `"hostkey"`, report the mismatch warning and ask the user to verify whether the machine was reinstalled or reassigned before running `npudash auth reset-hostkey <device> --yes`.
+4. **NEVER disable or bypass OpenSSH host key verification**: Never pass `StrictHostKeyChecking=no` or `UserKnownHostsFile=/dev/null` / `NUL`.
 
 For full CLI flags, JSON response schemas, and error-code remediation, read [references/commands.md](references/commands.md).
