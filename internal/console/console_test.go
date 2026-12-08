@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -395,8 +394,20 @@ func TestVerifySyncsSystemKnownHostsAndResetRemovesIt(t *testing.T) {
 	}
 
 	if sshBin, err := exec.LookPath("ssh"); err == nil {
+		// OpenSSH expands ~ via getpwuid (Unix) / OS user profile API (Windows)
+		// rather than $HOME/$USERPROFILE, so point it at the test known_hosts via -F.
+		cfgPath := filepath.Join(home, "ssh_config")
+		cfgBody := "UserKnownHostsFile \"" + filepath.ToSlash(knownPath) + "\"\n"
+		if wErr := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+		if pErr := sshkey.ProtectPrivateFile(cfgPath); pErr != nil {
+			t.Fatal(pErr)
+		}
+
 		runDirectSSH := func() ([]byte, error) {
 			args := []string{
+				"-F", cfgPath,
 				"-T", "-n",
 				"-o", "BatchMode=yes",
 				"-o", "StrictHostKeyChecking=yes",
@@ -404,18 +415,9 @@ func TestVerifySyncsSystemKnownHostsAndResetRemovesIt(t *testing.T) {
 				"-o", "IdentitiesOnly=yes",
 				"-i", keyPath,
 				"-p", portText,
+				"ops@" + host,
+				"printf 'NPU_CONSOLE_AUTH_OK\\n'",
 			}
-			// Windows OpenSSH resolves ~/.ssh/known_hosts via the OS user profile API
-			// rather than USERPROFILE/HOME, so point it at the test known_hosts file on Windows.
-			if runtime.GOOS == "windows" {
-				cfgPath := filepath.Join(home, "ssh_config")
-				cfgBody := "UserKnownHostsFile \"" + filepath.ToSlash(knownPath) + "\"\n"
-				if wErr := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); wErr != nil {
-					t.Fatal(wErr)
-				}
-				args = append([]string{"-F", cfgPath}, args...)
-			}
-			args = append(args, "ops@"+host, "printf 'NPU_CONSOLE_AUTH_OK\\n'")
 			return exec.Command(sshBin, args...).CombinedOutput()
 		}
 
